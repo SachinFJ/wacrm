@@ -29,6 +29,11 @@ db.exec(`
   PRAGMA busy_timeout = 5000;
   CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS owner_login_challenges (
+    token_hash TEXT PRIMARY KEY, code_hash TEXT NOT NULL, code_expires INTEGER NOT NULL,
+    expires INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, last_send INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS owner_login_sends (id TEXT PRIMARY KEY, time INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, created TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS credentials (project TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, data TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS records (

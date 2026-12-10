@@ -3,13 +3,17 @@ import { Check, ChevronDown, CircleAlert, LoaderCircle, Plus, Search, X } from '
 import type { Contact } from './model';
 import { contactAddress } from './model';
 
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
 export async function api<T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>): Promise<T> {
   const response = await fetch('/api' + path, {
     method, headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || 'The request could not be completed.');
+  if (!response.ok) throw new ApiError(data.error || 'The request could not be completed.', response.status);
   return data as T;
 }
 export const base = (id: string) => '/projects/' + id;

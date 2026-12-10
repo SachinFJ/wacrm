@@ -29,11 +29,13 @@ Open `http://127.0.0.1:3000`. This local test workspace uses `data/test` and sta
 
 For an existing checkout, open that folder and run `git pull --ff-only origin main`. Run `npm ci`, `npm run build` and the tests again after pulling.
 
-To run in owner mode, copy `.env.example` to `.env`, set `CRM_HOST=127.0.0.1` for local access, then run `npm start`. Create a password with at least 12 characters on first launch. For a server exposed over HTTPS, set a strong random `CRM_SETUP_TOKEN` before exposing the application and use a persistent `CRM_DATA_DIR`. Set `CRM_TRUST_PROXY=1` when exactly one trusted reverse proxy sets forwarded headers in front of RelayDesk.
+To run in owner mode, copy `.env.example` to `.env`. Set `CRM_OWNER_EMAIL` and `CRM_OWNER_PASSWORD` to the owner's email and a private password of 12 to 128 characters. Set `CRM_HOST=127.0.0.1` for local access and run `npm start` after building. Use the configured email and password on the RelayDesk sign-in page. Keep the credentials in the server environment. Changing the email, password or email-code policy invalidates existing owner sessions on restart and preserves workspace data.
+
+For email verification, set `ZEPTO_API_TOKEN` to the Mail Agent's send-mail token, `SENDER_EMAIL` to its verified sender address and `ZEPTO_BASE_URL` to its regional API base URL. RelayDesk uses the India endpoint by default. With ZeptoMail configured, RelayDesk automatically sends a six-digit code to `CRM_OWNER_EMAIL` after validating the password. Each code is valid for up to five minutes, can be used once and is limited to five verification attempts across the sign-in challenge. Leave the three ZeptoMail settings blank for password-only sign-in. Incomplete ZeptoMail settings or failed delivery block completion of the email verification step.
 
 ## Deploy as a Hostinger Node.js Web App
 
-Use the Other framework preset, Node.js 24, `npm run build` and `server.js` as the entry file. In hPanel, set `CRM_DEMO=0`, `CRM_QUEUE_MODE=cron` and a random `CRM_SETUP_TOKEN`. Set `CRM_TRUST_PROXY=1` when the service is behind one trusted HTTPS proxy. Cron mode uses `~/.relaydesk` by default, outside the deployment folder. Set an absolute `CRM_DATA_DIR` if hosting more than one RelayDesk instance under the same account.
+Use the Other framework preset, Node.js 24, `npm run build` and `server.js` as the entry file. In hPanel, set `CRM_DEMO=0`, `CRM_QUEUE_MODE=cron`, `CRM_OWNER_EMAIL` and `CRM_OWNER_PASSWORD` before deploying the email login release. Set `CRM_TRUST_PROXY=1` when the service is behind one trusted HTTPS proxy. Sign in over HTTPS. Cron mode uses `~/.relaydesk` by default, outside the deployment folder. Keep the existing `CRM_DATA_DIR` when updating an installation. Use a separate absolute data directory for each additional instance.
 
 Set a one-minute cron job using your account and domain paths. The environment file lets the cron command read the same settings as the web service.
 

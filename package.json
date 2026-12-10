@@ -7,13 +7,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev": "concurrently -k \"tsx watch server/index.ts\" \"vite --host 0.0.0.0\"",
+    "dev": "concurrently -k \"tsx watch --env-file-if-exists=.env server/index.ts\" \"vite --host 0.0.0.0\"",
     "typecheck": "tsc --noEmit",
     "build": "npm run typecheck && vite build && esbuild server/entry.ts --bundle --platform=node --target=node24 --packages=external --format=esm --outfile=dist/server.mjs",
     "start": "node --env-file-if-exists=.env dist/server.mjs",
     "start:demo": "node --input-type=module --eval \"process.env.CRM_DEMO='1'; process.env.CRM_DATA_DIR ||= './data/test'; process.env.CRM_HOST='127.0.0.1'; await import('./dist/server.mjs');\"",
     "test": "node --import tsx --test tests/*.test.ts",
-    "test:browser": "node tests/browser-smoke.mjs",
+    "test:browser": "node tests/browser-smoke.mjs && node tests/owner-browser.mjs",
     "verify": "npm test && npm run build && npm run test:browser"
   },
   "dependencies": {

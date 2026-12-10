@@ -1,8 +1,6 @@
 import express, { type NextFunction, type Request, type Response } from 'express';
 import helmet from 'helmet';
-import { rateLimit } from 'express-rate-limit';
-import { createHmac, randomInt, scrypt, timingSafeEqual } from 'node:crypto';
-import { promisify } from 'node:util';
+import { createHmac, randomInt } from 'node:crypto';
 import { resolve } from 'node:path';
 import { z } from 'zod';
 import type { AnalystDay, AudienceReason, Campaign, CampaignAudience, ConsentEvent, ConsentKeywords, Contact, Flow, Log, Message, OtpHistory, OtpProfile, QuickReply, Settings, Template, TemplateMedia, TemplateValues } from '../src/model';
@@ -17,17 +15,12 @@ import {
 import { templateParameters } from '../src/model';
 import { callbackAddress, enqueueCallback } from './callbacks';
 import { uploadWhatsAppMedia, validateMedia, type TemplateAsset } from './media';
+import { registerOwnerAuth, secureEqual } from './owner-auth';
 
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 const fail = (status: number, message: string): never => { throw new HttpError(status, message); };
-const derivePassword = promisify(scrypt);
-const secureEqual = (left: string, right: string) => {
-  const first = Buffer.from(left);
-  const second = Buffer.from(right);
-  return first.length === second.length && timingSafeEqual(first, second);
-};
 
 const app = express();
 if (process.env.CRM_TRUST_PROXY === '1') app.set('trust proxy', 1);
@@ -41,57 +34,7 @@ app.use('/api', express.json({ limit: '10mb', verify: (request, _response, body)
   if (request.url?.startsWith('/webhooks/')) (request as Request & { rawBody: Buffer }).rawBody = body;
 } }));
 
-const settingsValue = (name: string) => (db.prepare('SELECT value FROM app_settings WHERE key=?').get(name) as { value: string } | undefined)?.value;
-const authCookie = 'relaydesk_session';
-const sessionLifetime = 7 * 86400_000;
-function sessionId(request: Request) {
-  return /^([a-f\d]{64})$/.exec(request.headers.cookie?.split(/;\s*/).find(cookie => cookie.startsWith(authCookie + '='))?.slice(authCookie.length + 1) || '')?.[1];
-}
-function authenticated(request: Request) {
-  if (demo) return true;
-  const session = sessionId(request);
-  return Boolean(session && db.prepare('SELECT 1 FROM sessions WHERE token=? AND expires>?').get(sha256(session), Date.now()));
-}
-function setSession(request: Request, response: Response) {
-  const value = token(32);
-  db.prepare('DELETE FROM sessions WHERE expires<=?').run(Date.now());
-  db.prepare('INSERT INTO sessions(token,expires) VALUES(?,?)').run(sha256(value), Date.now() + sessionLifetime);
-  response.cookie(authCookie, value, { httpOnly: true, sameSite: 'strict', path: '/', secure: request.secure, maxAge: sessionLifetime });
-}
-const loginRate = rateLimit({ windowMs: 15 * 60_000, limit: 12, standardHeaders: 'draft-8', legacyHeaders: false,
-  message: { error: 'Too many login attempts. Try again in 15 minutes.' } });
-const passwordInput = z.object({ password: z.string().min(12, 'Use at least 12 characters.').max(128) });
-app.get('/api/session', (request, response) => response.json({ authenticated: authenticated(request), needsSetup: !demo && !settingsValue('owner_password'), demo }));
-app.post('/api/setup', loginRate, async (request, response) => {
-  if (demo || settingsValue('owner_password')) return fail(409, 'The owner account is already configured.');
-  if (process.env.CRM_SETUP_TOKEN && !secureEqual(request.get('x-setup-token') || '', process.env.CRM_SETUP_TOKEN)) {
-    return fail(403, 'Enter the setup key configured on the server.');
-  }
-  if (request.get('sec-fetch-site') === 'cross-site') return fail(403, 'This request must come from RelayDesk.');
-  const { password } = passwordInput.parse(request.body);
-  const salt = token(16);
-  const hash = await derivePassword(password, salt, 64) as Buffer;
-  if (!db.prepare("INSERT OR IGNORE INTO app_settings(key,value) VALUES('owner_password',?)").run(salt + ':' + hash.toString('hex')).changes) {
-    return fail(409, 'The owner account is already configured.');
-  }
-  setSession(request, response);
-  response.json({ ok: true });
-});
-app.post('/api/login', loginRate, async (request, response) => {
-  const saved = settingsValue('owner_password');
-  if (demo || !saved) return fail(409, 'Owner login is unavailable.');
-  const { password } = passwordInput.parse(request.body);
-  const [salt, hash] = saved.split(':');
-  const actual = await derivePassword(password, salt, 64) as Buffer;
-  if (!secureEqual(hash, actual.toString('hex'))) return fail(401, 'Incorrect password.');
-  setSession(request, response);
-  response.json({ ok: true });
-});
-app.post('/api/logout', (request, response) => {
-  const value = sessionId(request);
-  if (value) db.prepare('DELETE FROM sessions WHERE token=?').run(sha256(value));
-  response.clearCookie(authCookie, { httpOnly: true, sameSite: 'strict', path: '/', secure: request.secure }).json({ ok: true });
-});
+const authenticated = process.argv.includes('--queue-once') ? () => false : registerOwnerAuth(app, fail);
 
 app.post('/api/internal/queue', async (request, response) => {
   const queueToken = process.env.CRM_QUEUE_TOKEN;
@@ -1069,9 +1012,6 @@ if (process.argv.includes('--queue-once')) {
     process.exitCode = 1;
   });
 } else {
-  if (!demo && queueMode === 'cron' && !settingsValue('owner_password') && !process.env.CRM_SETUP_TOKEN) {
-    throw new Error('Set CRM_SETUP_TOKEN before starting a new shared-hosting workspace.');
-  }
   if (queueMode === 'continuous') startWorker();
   const port = Number(process.env.PORT || 3000);
   const host = process.env.CRM_HOST || '0.0.0.0';

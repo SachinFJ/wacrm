@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { request as httpRequest } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,6 +13,12 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { CampaignAudience, ConsentEvent, Contact, Message, OtpHistory, Project, ProjectData, Settings, Template } from '../src/model';
 
+const ownerCredentials = { email: 'owner@example.test', password: 'a-long-owner-password' };
+const mailEnvironment = {
+  ZEPTO_API_TOKEN: 'Zoho-enczapikey relaydesk-fixture-token', SENDER_EMAIL: 'signin@example.test',
+  ZEPTO_BASE_URL: 'https://api.zeptomail.in/',
+};
+
 async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   for (let index = 0; index < 65; index++) {
     const result = await run();
@@ -21,7 +28,8 @@ async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   throw new Error('Expected state was not reached.');
 }
 
-async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueMode = 'continuous', queueToken?: string) {
+async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueMode = 'continuous', queueToken?: string,
+  options: NodeJS.ProcessEnv = {}) {
   const directory = restoredDirectory ?? await mkdtemp(join(tmpdir(), 'relaydesk-test-'));
   const socket = createServer();
   await new Promise<void>(resolve => socket.listen(0, '127.0.0.1', resolve));
@@ -31,13 +39,18 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
   await new Promise<void>(resolve => socket.close(() => resolve()));
   const origin = 'http://127.0.0.1:' + port;
   let child: ChildProcess;
-  let cookie = '';
+  const cookies = new Map<string, string>();
+  let overrides = options;
   async function start() {
     const preloads = mode === 'live' ? ['--import', './tests/meta-fixture.mjs'] : [];
+    if (overrides.ZEPTO_API_TOKEN === mailEnvironment.ZEPTO_API_TOKEN) preloads.push('--import', './tests/owner-mail-fixture.mjs');
     child = spawn(process.execPath, ['--import', 'tsx', ...preloads, 'server/index.ts'], {
       env: { ...process.env, PORT: String(port), CRM_HOST: '127.0.0.1', CRM_DEMO: mode === 'demo' ? '1' : '0',
         CRM_DATA_DIR: directory, CRM_QUEUE_MODE: queueMode, CRM_QUEUE_TOKEN: queueToken,
-        CRM_TRUST_PROXY: '0', CRM_SETUP_TOKEN: 'test-bootstrap-key', CRM_MASTER_KEY: undefined },
+        CRM_TRUST_PROXY: '0', CRM_MASTER_KEY: undefined,
+        ZEPTO_API_TOKEN: undefined, SENDER_EMAIL: undefined, ZEPTO_BASE_URL: undefined, RELAYDESK_TEST_MAIL_FAILURE: undefined,
+        CRM_OWNER_EMAIL: mode === 'live' ? ownerCredentials.email : undefined,
+        CRM_OWNER_PASSWORD: mode === 'live' ? ownerCredentials.password : undefined, ...overrides },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
@@ -58,14 +71,21 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>(resolve => { child.once('exit', () => resolve()); child.kill('SIGTERM'); });
   }
+  const cookieHeader = () => [...cookies].map(([key, value]) => key + '=' + value).join('; ');
   async function raw(path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) {
     const response = await fetch(origin + '/api' + path, {
       method,
-      headers: { ...(cookie ? { Cookie: cookie } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+      headers: { ...(cookies.size ? { Cookie: cookieHeader() } : {}), ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
-    const next = response.headers.get('set-cookie');
-    if (next) cookie = next.split(';', 1)[0];
+    if (!Object.hasOwn(headers, 'Cookie')) for (const header of response.headers.getSetCookie()) {
+      const pair = header.split(';', 1)[0];
+      const split = pair.indexOf('=');
+      const name = pair.slice(0, split);
+      const value = pair.slice(split + 1);
+      if (value) cookies.set(name, value);
+      else cookies.delete(name);
+    }
     return response;
   }
   async function request<T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>): Promise<T> {
@@ -85,7 +105,20 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
     throw error;
   }
   return {
-    raw, request, restart: async () => { await stop(); await start(); }, close,
+    origin, raw, request, cookieHeader,
+    restart: async (changed: NodeJS.ProcessEnv = {}) => { await stop(); overrides = { ...overrides, ...changed }; await start(); },
+    close,
+    async lastEmail() {
+      const data = await readFile(join(directory, 'fixture-mail.ndjson'), 'utf8');
+      return JSON.parse(data.trim().split('\n').at(-1)!) as { email: string; code: string };
+    },
+    setEmailChallengeTimes(timing: { codeExpired?: boolean; allowResend?: boolean }) {
+      const database = new DatabaseSync(join(directory, 'relaydesk.sqlite'));
+      try {
+        if (timing.codeExpired) database.prepare('UPDATE owner_login_challenges SET code_expires=?').run(Date.now() - 1);
+        if (timing.allowResend) database.prepare('UPDATE owner_login_challenges SET last_send=?').run(Date.now() - 61_000);
+      } finally { database.close(); }
+    },
     async callbacks() {
       const data = await readFile(join(directory, 'callback-test.ndjson'), 'utf8').catch(error => {
         if (error.code === 'ENOENT') return '';
@@ -128,6 +161,117 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
     },
   };
 }
+
+test('owner sign-in requires configured credentials and exposes no public account setup', async () => {
+  const unconfigured = await fixture('live', undefined, 'continuous', undefined, { CRM_OWNER_EMAIL: undefined, CRM_OWNER_PASSWORD: undefined });
+  try {
+    assert.deepEqual(await unconfigured.request('/session'), { authenticated: false, configured: false, demo: false });
+    assert.equal((await unconfigured.raw('/setup', 'POST', ownerCredentials)).status, 401);
+    assert.equal((await unconfigured.raw('/login', 'POST', ownerCredentials)).status, 503);
+    assert.equal((await unconfigured.raw('/projects')).status, 401);
+  } finally { await unconfigured.close(); }
+
+  const env = await fixture('live', undefined, 'continuous', undefined, { CRM_TRUST_PROXY: '1' });
+  try {
+    const { request, raw } = env;
+    assert.equal((await raw('/login', 'POST', { password: ownerCredentials.password })).status, 400);
+    const wrongEmail = await raw('/login', 'POST', { ...ownerCredentials, email: 'wrong@example.test' });
+    const wrongPassword = await raw('/login', 'POST', { ...ownerCredentials, password: 'wrong-password' });
+    assert.equal(wrongEmail.status, 401);
+    assert.equal(wrongPassword.status, 401);
+    assert.deepEqual(await wrongEmail.json(), await wrongPassword.json());
+    assert.equal((await raw('/login', 'POST', ownerCredentials, { Origin: 'https://unrelated.example.test' })).status, 403);
+    const viaProxy = (headers: Record<string, string>) => new Promise<{status?: number; cookies: string[]}>((resolve, reject) => {
+      const body = JSON.stringify({ ...ownerCredentials, email: ownerCredentials.email.toUpperCase() });
+      const server = httpRequest(env.origin + '/api/login', {
+        method: 'POST', headers: { Host: 'relaydesk.example.test', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), ...headers },
+      }, result => {
+        result.resume();
+        result.on('end', () => resolve({ status: result.statusCode, cookies: result.headers['set-cookie'] || [] }));
+      });
+      server.on('error', reject);
+      server.end(body);
+    });
+    assert.equal((await viaProxy({})).status, 403);
+    const secure = await viaProxy({ 'X-Forwarded-Proto': 'https', Origin: 'https://relaydesk.example.test' });
+    assert.equal(secure.status, 200);
+    const session = secure.cookies.find(value => /^relaydesk_session=[a-f0-9]{64}/.test(value));
+    assert.match(session!, /HttpOnly/);
+    assert.match(session!, /; Secure/);
+    assert.match(session!, /SameSite=Strict/);
+    assert.match(session!, /Max-Age=43200/);
+    await request('/login', 'POST', { ...ownerCredentials, email: ownerCredentials.email.toUpperCase() });
+    const stored = await request<Project>('/projects', 'POST', { name: 'Retained project' });
+    const oldSession = env.cookieHeader();
+    await env.restart({ CRM_OWNER_PASSWORD: 'a-rotated-owner-password' });
+    assert.equal((await raw('/projects', 'GET', undefined, { Cookie: oldSession })).status, 401);
+    assert.equal((await raw('/login', 'POST', ownerCredentials)).status, 401);
+    await request('/login', 'POST', { ...ownerCredentials, password: 'a-rotated-owner-password' });
+    assert.equal((await request<Project[]>('/projects'))[0].id, stored.id);
+    const active = env.cookieHeader();
+    await request('/logout', 'POST');
+    assert.equal((await raw('/projects', 'GET', undefined, { Cookie: active })).status, 401);
+  } finally { await env.close(); }
+});
+
+test('the ZeptoMail email challenge is browser-bound, rate-limited and consumed once before issuing a session', async () => {
+  const env = await fixture('live', undefined, 'continuous', undefined, mailEnvironment);
+  try {
+    const { raw, request } = env;
+    const start = await raw('/login', 'POST', ownerCredentials);
+    assert.equal(start.status, 202);
+    const challenge = await start.json();
+    assert.equal(challenge.emailCode.address, 'o•••@example.test');
+    assert.equal('code' in challenge.emailCode, false);
+    assert.equal((await raw('/projects')).status, 401);
+    assert.ok(start.headers.getSetCookie().some(value => /^relaydesk_signin=[a-f0-9]{64};.*HttpOnly.*SameSite=Strict/.test(value)));
+    assert.ok(!start.headers.getSetCookie().some(value => /^relaydesk_session=[a-f0-9]{64}/.test(value)));
+    const interceptedCookie = env.cookieHeader();
+    const initial = await env.lastEmail();
+    assert.equal(initial.email, ownerCredentials.email);
+    assert.equal((await raw('/session', 'GET', undefined, { Cookie: '' }).then(response => response.json())).emailCode, undefined);
+    assert.equal((await raw('/login/verify', 'POST', { code: initial.code }, { Cookie: '' })).status, 401);
+    env.setEmailChallengeTimes({ codeExpired: true });
+    assert.equal((await raw('/login/verify', 'POST', { code: initial.code })).status, 401);
+    assert.equal((await raw('/login/resend', 'POST')).status, 429);
+    env.setEmailChallengeTimes({ allowResend: true });
+    assert.equal((await raw('/login/resend', 'POST')).status, 200);
+    const renewed = await env.lastEmail();
+    assert.notEqual(renewed.code, initial.code);
+    assert.equal((await raw('/login/verify', 'POST', { code: initial.code })).status, 401);
+    const result = await Promise.all([raw('/login/verify', 'POST', { code: renewed.code }), raw('/login/verify', 'POST', { code: renewed.code })]);
+    assert.deepEqual(result.map(response => response.status).sort(), [200, 401]);
+    assert.equal((await raw('/projects')).status, 200);
+    assert.equal((await raw('/login/verify', 'POST', { code: renewed.code }, { Cookie: interceptedCookie })).status, 401);
+
+    await request('/logout', 'POST');
+    assert.equal((await raw('/login', 'POST', ownerCredentials)).status, 202);
+    const latest = await env.lastEmail();
+    const wrongCode = latest.code === '000000' ? '000001' : '000000';
+    for (let index = 0; index < 5; index++) assert.equal((await raw('/login/verify', 'POST', { code: wrongCode })).status, 401);
+    assert.equal((await raw('/login/verify', 'POST', { code: latest.code })).status, 401);
+    assert.equal((await raw('/projects')).status, 401);
+    await env.restart({ RELAYDESK_TEST_MAIL_FAILURE: '1' });
+    const rejected = await raw('/login', 'POST', ownerCredentials);
+    assert.equal(rejected.status, 503);
+    assert.doesNotMatch(await rejected.text(), /fixture-provider-rejection|relaydesk-fixture-token/);
+    assert.equal((await raw('/projects')).status, 401);
+    await env.restart({ RELAYDESK_TEST_MAIL_FAILURE: 'unexpected' });
+    assert.equal((await raw('/login', 'POST', ownerCredentials)).status, 503);
+    assert.equal((await raw('/projects')).status, 401);
+  } finally { await env.close(); }
+});
+
+test('incomplete or invalid ZeptoMail configuration does not allow password-only sign-in', async () => {
+  const env = await fixture('live', undefined, 'continuous', undefined, { SENDER_EMAIL: mailEnvironment.SENDER_EMAIL });
+  try {
+    assert.equal((await env.raw('/login', 'POST', ownerCredentials)).status, 503);
+    assert.equal((await env.raw('/projects')).status, 401);
+    await env.restart({ ...mailEnvironment, ZEPTO_BASE_URL: 'https://not-a-zeptomail-host.example.test' });
+    assert.equal((await env.raw('/login', 'POST', ownerCredentials)).status, 503);
+    assert.equal((await env.raw('/projects')).status, 401);
+  } finally { await env.close(); }
+});
 
 test('personal projects isolate contacts, bots, OTP, campaign delivery and events across restarts', async () => {
   const env = await fixture('demo');
@@ -360,7 +504,7 @@ test('managed cron drains the live web database only with its queue token', asyn
   const env = await fixture('live', undefined, 'cron', queueToken);
   try {
     const { raw, request } = env;
-    await request('/setup', 'POST', { password: 'a-long-owner-password' }, { 'x-setup-token': 'test-bootstrap-key' });
+    await request('/login', 'POST', ownerCredentials);
     const project = await request<Project>('/projects', 'POST', { name: 'Managed cron' });
     const root = '/projects/' + project.id;
     await request(root + '/settings', 'PUT', { phoneNumberId: '123451234512', wabaId: '1234212342',
@@ -446,7 +590,7 @@ test('Meta template submission and rich utility delivery preserve button indexes
   const env = await fixture('live');
   try {
     const { request, raw } = env;
-    await request('/setup', 'POST', { password: 'a-long-owner-password' }, { 'x-setup-token': 'test-bootstrap-key' });
+    await request('/login', 'POST', ownerCredentials);
     const project = await request<Project>('/projects', 'POST', { name: 'Rich WhatsApp' });
     const root = '/projects/' + project.id;
     const integration = '/integrations/' + project.id;
@@ -514,9 +658,9 @@ test('private mode gates access and verifies signed webhook routing and the Clou
   try {
     const { request, raw } = env;
     assert.equal((await raw('/projects')).status, 401);
-    assert.equal((await raw('/setup', 'POST', { password: 'a-long-owner-password' })).status, 403);
-    await request('/setup', 'POST', { password: 'a-long-owner-password' }, { 'x-setup-token': 'test-bootstrap-key' });
-    assert.equal((await raw('/setup', 'POST', { password: 'a-long-owner-password' })).status, 409);
+    assert.equal((await raw('/setup', 'POST', ownerCredentials)).status, 401);
+    await request('/login', 'POST', ownerCredentials);
+    assert.equal((await raw('/setup', 'POST', ownerCredentials)).status, 404);
     const first = await request<Project>('/projects', 'POST', { name: 'First live' });
     const second = await request<Project>('/projects', 'POST', { name: 'Second live' });
     const firstPath = '/projects/' + first.id;
@@ -650,13 +794,13 @@ test('private mode gates access and verifies signed webhook routing and the Clou
 
     await request('/logout', 'POST');
     assert.equal((await raw(firstPath)).status, 401);
-    await request('/login', 'POST', { password: 'a-long-owner-password' });
+    await request('/login', 'POST', ownerCredentials);
     assert.equal((await raw(firstPath)).status, 200);
 
     const restored = await fixture('live', await env.snapshot());
     try {
       assert.equal((await restored.raw(secondPath)).status, 401);
-      await restored.request('/login', 'POST', { password: 'a-long-owner-password' });
+      await restored.request('/login', 'POST', ownerCredentials);
       const restoredSettings = await restored.request<Settings>(secondPath + '/settings');
       assert.equal(restoredSettings.verifyToken, settings.verifyToken);
       assert.equal(restoredSettings.hasSecret, true);

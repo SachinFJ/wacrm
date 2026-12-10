@@ -8,9 +8,10 @@ import { Bots, Otp, Settings } from './Automation';
 import { Dashboard } from './Dashboard';
 import { DeveloperDocs } from './DeveloperDocs';
 import { Inbox } from './Inbox';
+import { AuthFrame, SignIn, type OwnerSession } from './SignIn';
 import type { Project, ProjectData } from './model';
 import { ActivityLog, Campaigns, Consent, Contacts, Templates } from './WorkspacePages';
-import { api, Avatar, base, Button, Empty, ErrorText, Field, FormActions, IconButton, Modal, SuccessMark } from './ui';
+import { api, ApiError, Avatar, base, Button, Empty, ErrorText, Field, FormActions, IconButton, Modal, SuccessMark } from './ui';
 import './styles.css';
 
 const nav = [
@@ -35,41 +36,12 @@ const nav = [
 const allPages = nav.flatMap(group => [...group.pages]);
 type Page = typeof allPages[number]['key'];
 const pageFromHash = () => allPages.find(item => item.key === window.location.hash.slice(1))?.key || 'overview';
-interface Session { authenticated: boolean; needsSetup: boolean; demo: boolean }
 
 function Logo() {
   return <div className="brand"><div className="brand-mark"><MessageSquareText size={22} strokeWidth={2.05} /></div>
     <div><strong>RelayDesk</strong><small>WhatsApp CRM</small></div></div>;
 }
-function SignIn({ session, onSignIn }: { session: Session; onSignIn: () => void }) {
-  const [password, setPassword] = useState('');
-  const [setupKey, setSetupKey] = useState('');
-  const [askSetupKey, setAskSetupKey] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  async function submit(event: FormEvent) {
-    event.preventDefault(); setBusy(true); setError('');
-    try {
-      await api(session.needsSetup ? '/setup' : '/login', 'POST', { password }, setupKey ? { 'x-setup-token': setupKey } : undefined);
-      onSignIn();
-    } catch (issue) {
-      const message = (issue as Error).message;
-      setError(message); if (message.includes('setup key')) setAskSetupKey(true);
-    } finally { setBusy(false); }
-  }
-  return <main className="auth-screen"><div className="auth-card card">
-    <Logo /><div className="empty-icon"><LockKeyhole size={23} /></div>
-    <h1>{session.needsSetup ? 'Set up your private workspace' : 'Sign in to RelayDesk'}</h1>
-    <p>{session.needsSetup ? 'Create the password for your owner account.' : 'Enter the password for your owner account.'}</p>
-    <form className="settings-form" onSubmit={submit}>
-      <Field label="Owner password"><input required minLength={12} maxLength={128} type="password" autoComplete={session.needsSetup ? 'new-password' : 'current-password'}
-        value={password} onChange={event => setPassword(event.target.value)} /></Field>
-      {askSetupKey && <Field label="Server setup key"><input autoComplete="off" type="password" value={setupKey} required onChange={event => setSetupKey(event.target.value)} /></Field>}
-      <ErrorText error={error} /><Button type="submit" tone="primary" disabled={busy}>{session.needsSetup ? 'Create owner account' : 'Sign in'} <ArrowRight size={16} /></Button>
-    </form>
-  </div></main>;
-}
-function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => void }) {
+function Workspace({ session, onSignOut }: { session: OwnerSession; onSignOut: () => void }) {
   const [projects, setProjects] = useState<Project[]>([]);
   const [active, setActive] = useState(localStorage.getItem('relaydesk-project') || '');
   const [contact, setContact] = useState<string>();
@@ -106,8 +78,11 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
       const found = await api<Project[]>('/projects');
       setProjects(found);
       setActive(current => found.some(item => item.id === current) ? current : found[0]?.id || '');
-    } catch (issue) { setLoadError((issue as Error).message); } finally { setLoaded(true); }
-  }, []);
+    } catch (issue) {
+      if (issue instanceof ApiError && issue.status === 401) onSignOut();
+      else setLoadError((issue as Error).message);
+    } finally { setLoaded(true); }
+  }, [onSignOut]);
   useEffect(() => { void loadProjects(); }, [loadProjects]);
 
   const refresh = useCallback(async () => {
@@ -119,9 +94,10 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
       setData(latest);
       setProjects(current => current.map(item => item.id === active ? latest.project : item));
     } catch (issue) {
-      if (selected.current.active === active) setLoadError((issue as Error).message);
+      if (issue instanceof ApiError && issue.status === 401) onSignOut();
+      else if (selected.current.active === active) setLoadError((issue as Error).message);
     }
-  }, [active, days]);
+  }, [active, days, onSignOut]);
   useEffect(() => {
     if (!active) return;
     localStorage.setItem('relaydesk-project', active);
@@ -251,15 +227,16 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   </div>;
 }
 function App() {
-  const [session, setSession] = useState<Session>();
+  const [session, setSession] = useState<OwnerSession>();
   const [error, setError] = useState('');
-  function load() {
+  const load = useCallback(() => {
     setError('');
-    void api<Session>('/session').then(setSession).catch(issue => setError(issue.message));
-  }
-  useEffect(load, []);
-  if (error) return <main className="auth-screen"><div className="auth-card card"><Logo /><ErrorText error={error} /><Button onClick={load}>Try again</Button></div></main>;
+    void api<OwnerSession>('/session').then(setSession).catch(issue => setError(issue.message));
+  }, []);
+  useEffect(load, [load]);
+  if (error) return <AuthFrame brand={<Logo />}><h1 id="auth-title">Could not open RelayDesk</h1>
+    <ErrorText error={error} /><Button onClick={load}>Try again</Button></AuthFrame>;
   if (!session) return <main className="auth-screen"><div className="loading"><span className="loader" />Loading RelayDesk…</div></main>;
-  return session.authenticated ? <Workspace session={session} onSignOut={load} /> : <SignIn session={session} onSignIn={load} />;
+  return session.authenticated ? <Workspace session={session} onSignOut={load} /> : <SignIn session={session} brand={<Logo />} onSignIn={load} />;
 }
 createRoot(document.getElementById('root')!).render(<App />);
