@@ -43,6 +43,8 @@ Set a one-minute cron job using your account and domain paths. The environment f
 
 In this mode, inbox and integration sends and OTPs are submitted during their request. The cron command processes due campaigns, automations and eligible retries in batches. Open the cron output after deployment to confirm the command runs. The Git branch selected in hPanel controls which pushes deploy automatically.
 
+If the cron process and the web service use separate filesystems or home directories, add `CRM_QUEUE_ORIGIN` with the public HTTPS origin (for example, `https://crm.example.com`) and `CRM_QUEUE_TOKEN` with a random 32-byte hex token to the app environment in hPanel. Keep the cron command above. The command will use the token to call RelayDesk over HTTPS so scheduled work runs against the database already open in the web service.
+
 ## Connect a project to WhatsApp
 
 1. Create a project. In **Settings**, enter your Phone Number ID, WhatsApp Business Account ID, Graph API version, access token and Meta app secret. Use a token with access to this WhatsApp account and the messaging and management permissions required by your setup.

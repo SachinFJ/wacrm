@@ -21,7 +21,7 @@ async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   throw new Error('Expected state was not reached.');
 }
 
-async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueMode = 'continuous') {
+async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueMode = 'continuous', queueToken?: string) {
   const directory = restoredDirectory ?? await mkdtemp(join(tmpdir(), 'relaydesk-test-'));
   const socket = createServer();
   await new Promise<void>(resolve => socket.listen(0, '127.0.0.1', resolve));
@@ -36,7 +36,8 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
     const preloads = mode === 'live' ? ['--import', './tests/meta-fixture.mjs'] : [];
     child = spawn(process.execPath, ['--import', 'tsx', ...preloads, 'server/index.ts'], {
       env: { ...process.env, PORT: String(port), CRM_HOST: '127.0.0.1', CRM_DEMO: mode === 'demo' ? '1' : '0',
-        CRM_DATA_DIR: directory, CRM_QUEUE_MODE: queueMode, CRM_TRUST_PROXY: '0', CRM_SETUP_TOKEN: 'test-bootstrap-key', CRM_MASTER_KEY: undefined },
+        CRM_DATA_DIR: directory, CRM_QUEUE_MODE: queueMode, CRM_QUEUE_TOKEN: queueToken,
+        CRM_TRUST_PROXY: '0', CRM_SETUP_TOKEN: 'test-bootstrap-key', CRM_MASTER_KEY: undefined },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
@@ -299,6 +300,34 @@ test('shared hosting sends OTP and inbox replies immediately and drains broadcas
     const runs = await Promise.all([env.runQueueOnce(), env.runQueueOnce()]);
     assert.deepEqual(runs.map(run => run.stdout.trim()).sort(), ['RelayDesk queue processed 0 jobs.', 'RelayDesk queue processed 1 jobs.']);
     assert.deepEqual((await request<Message[]>(campaignPath)).map(message => message.status), ['delivered']);
+  } finally { await env.close(); }
+});
+
+test('managed cron drains the live web database only with its queue token', async () => {
+  const queueToken = 'a'.repeat(64);
+  const env = await fixture('live', undefined, 'cron', queueToken);
+  try {
+    const { raw, request } = env;
+    await request('/setup', 'POST', { password: 'a-long-owner-password' }, { 'x-setup-token': 'test-bootstrap-key' });
+    const project = await request<Project>('/projects', 'POST', { name: 'Managed cron' });
+    const root = '/projects/' + project.id;
+    await request(root + '/settings', 'PUT', { phoneNumberId: '123451234512', wabaId: '1234212342',
+      graphVersion: 'v24.0', accessToken: 'test-token', appSecret: 'test-app-secret' });
+    await request(root + '/settings/check', 'POST');
+    await request(root + '/templates/sync', 'POST');
+    await request(root + '/contacts', 'POST', { name: 'Test recipient', phone: '+91 90000 12345', optedIn: true });
+    const campaign = await request<{id: string}>(root + '/campaigns', 'POST', {
+      name: 'Managed delivery', templateId: '555001', params: ['R-47'],
+    });
+    const campaignPath = root + '/campaigns/' + campaign.id + '/messages';
+    const queuePath = '/internal/queue';
+    assert.equal((await raw(queuePath, 'POST')).status, 401);
+    assert.equal((await raw(queuePath, 'POST', undefined, { Authorization: 'Bearer ' + 'b'.repeat(64) })).status, 401);
+    assert.equal((await request<Message[]>(campaignPath))[0].status, 'queued');
+    const headers = { Authorization: 'Bearer ' + queueToken };
+    assert.deepEqual(await request(queuePath, 'POST', undefined, headers), { processed: 1 });
+    assert.equal((await request<Message[]>(campaignPath))[0].status, 'accepted');
+    assert.deepEqual(await request(queuePath, 'POST', undefined, headers), { processed: 0 });
   } finally { await env.close(); }
 });
 

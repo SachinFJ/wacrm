@@ -90,6 +90,16 @@ app.post('/api/logout', (request, response) => {
   response.clearCookie(authCookie, { httpOnly: true, sameSite: 'strict', path: '/', secure: request.secure }).json({ ok: true });
 });
 
+app.post('/api/internal/queue', async (request, response) => {
+  const queueToken = process.env.CRM_QUEUE_TOKEN;
+  if (demo || queueMode !== 'cron' || !queueToken || !/^[a-f0-9]{64}$/.test(queueToken)) {
+    return fail(404, 'Endpoint not found.');
+  }
+  const supplied = request.get('authorization')?.match(/^Bearer ([a-f0-9]{64})$/)?.[1];
+  if (!supplied || !secureEqual(supplied, queueToken)) return fail(401, 'A valid queue token is required.');
+  response.json({ processed: await runQueue() });
+});
+
 const validPhone = z.string().max(40).transform(phoneNumber).pipe(z.string().regex(/^[1-9]\d{7,14}$/, 'Use an international phone number with its country code.'));
 const stringValues = z.array(z.string().min(1).max(1024)).max(30);
 const required = (max = 100) => z.string().trim().min(1).max(max);
