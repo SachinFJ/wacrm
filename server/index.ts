@@ -787,6 +787,9 @@ if (process.argv.includes('--queue-once')) {
     process.exitCode = 1;
   });
 } else {
+  if (!demo && queueMode === 'cron' && !settingsValue('owner_password') && !process.env.CRM_SETUP_TOKEN) {
+    throw new Error('Set CRM_SETUP_TOKEN before starting a new shared-hosting workspace.');
+  }
   if (queueMode === 'continuous') startWorker();
   const port = Number(process.env.PORT || 3000);
   const host = process.env.CRM_HOST || '0.0.0.0';

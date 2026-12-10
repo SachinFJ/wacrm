@@ -33,7 +33,7 @@ To run in owner mode, copy `.env.example` to `.env`, set `CRM_HOST=127.0.0.1` fo
 
 ## Deploy as a Hostinger Node.js Web App
 
-Use the Express framework preset, Node.js 24, `npm run build` and `dist/server.mjs` as the entry file. In hPanel, set `CRM_DEMO=0`, `CRM_QUEUE_MODE=cron` and a random `CRM_SETUP_TOKEN`. Set `CRM_TRUST_PROXY=1` when the service is behind one trusted HTTPS proxy. Cron mode uses `~/.relaydesk` by default, outside the deployment folder. Set an absolute `CRM_DATA_DIR` if hosting more than one RelayDesk instance under the same account.
+Use the Other framework preset, Node.js 24, `npm run build` and `server.js` as the entry file. In hPanel, set `CRM_DEMO=0`, `CRM_QUEUE_MODE=cron` and a random `CRM_SETUP_TOKEN`. Set `CRM_TRUST_PROXY=1` when the service is behind one trusted HTTPS proxy. Cron mode uses `~/.relaydesk` by default, outside the deployment folder. Set an absolute `CRM_DATA_DIR` if hosting more than one RelayDesk instance under the same account.
 
 Set a one-minute cron job using your account and domain paths. The environment file lets the cron command read the same settings as the web service.
 
