@@ -1,6 +1,8 @@
 import { templateParameters } from '../src/model';
-import type { Campaign, CampaignSummary, Contact, Flow, Message, Project, Status, Step, Template } from '../src/model';
-import { all, credentials, db, decrypt, encrypt, get, log, many, now, projectById, put, saveInboundContact, transaction, uid, type Credentials, type InboundContact } from './store';
+import type { Campaign, CampaignSummary, Contact, Flow, Message, Project, QueueHealth, Status, Step, Template, TemplateValues } from '../src/model';
+import { all, consentKeywords, credentials, db, decrypt, encrypt, get, log, many, now, projectById, put, recordConsent, saveInboundContact, transaction, uid, type Credentials, type InboundContact } from './store';
+import { deliverCallback, enqueueCallback, type CallbackJob } from './callbacks';
+import { templateAssetForSend } from './media';
 
 export type MetaPayload = Record<string, unknown>;
 export class ProviderError extends Error {
@@ -31,7 +33,7 @@ export const withinWindow = (contact: Contact) => Boolean(contact.lastInbound &&
 export function contactText(text: string, contact: Contact) {
   return text.replaceAll('{{name}}', () => contact.name).replaceAll('{{phone}}', () => contact.phone ? '+' + contact.phone : '');
 }
-export function templatePayload(template: Template, params: string[], forOtp = false): MetaPayload {
+export function templatePayload(template: Template, params: string[], forOtp = false, values: TemplateValues = {}): MetaPayload {
   if (template.status !== 'APPROVED') throw new Error('Choose an approved template.');
   const names = templateParameters(template);
   if (template.category === 'AUTHENTICATION') {
@@ -49,6 +51,21 @@ export function templatePayload(template: Template, params: string[], forOtp = f
       type: 'text', text, ...(template.componentFormat === 'NAMED' ? { parameter_name: names[index] } : {}),
     })),
   }] : [];
+  if (!forOtp) {
+    if (Boolean(template.mediaHeader) !== Boolean(values.mediaId)) {
+      throw new Error(template.mediaHeader ? 'Upload the attachment required by this template.' : 'This template has no media header.');
+    }
+    if (template.mediaHeader && values.mediaId) {
+      components.unshift({ type: 'header', parameters: [{ type: template.mediaHeader, [template.mediaHeader]: { id: values.mediaId } }] });
+    }
+    const urls = values.urlParams || [];
+    if (urls.length !== (template.urlButtons?.length || 0) || urls.some(value => !value.trim() || /\s/.test(value))) {
+      throw new Error('Enter the URL suffix for each dynamic button without spaces.');
+    }
+    template.urlButtons?.forEach((button, index) => components.push({
+      type: 'button', sub_type: 'url', index: String(button.index), parameters: [{ type: 'text', text: urls[index] }],
+    }));
+  }
   if (forOtp) components.push({ type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: params[0] }] });
   return { type: 'template', template: { name: template.name, language: { code: template.language }, components } };
 }
@@ -57,17 +74,18 @@ export function templatePreview(template: Template, params: string[]) {
   return template.body.replace(/{{\s*([\w]+)\s*}}/g, (value, name: string) => params[keys.indexOf(name)] ?? value);
 }
 
-interface SendData { messageId: string; phone?: string; payload: MetaPayload; otpId?: string; phoneNumberId?: string }
+interface SendData { messageId: string; phone?: string; payload: MetaPayload; otpId?: string; phoneNumberId?: string; templateMediaId?: string }
 interface BotData { contactId: string; flowId: string; stepId: string; steps: Step[]; incoming: string; inboundTime: string }
-interface Job { id: string; project: string; kind: 'send' | 'bot'; data: string; due: number; state: string; attempts: number }
+interface Job { id: string; project: string; kind: 'send' | 'bot' | 'callback'; data: string; due: number; state: string; attempts: number }
 
-function enqueue(project: string, kind: Job['kind'], data: SendData | BotData, due: number, priority = 20) {
+function enqueue(project: string, kind: 'send' | 'bot', data: SendData | BotData, due: number, priority = 20) {
   db.prepare('INSERT INTO jobs(id,project,kind,data,due,priority,message_id) VALUES(?,?,?,?,?,?,?)')
     .run(uid(), project, kind, encrypt(JSON.stringify(data)), due, priority, 'messageId' in data ? data.messageId : null);
 }
 
 export function enqueueMessage(project: string, contact: Contact, options: {
-  text: string; source: Message['source']; payload: MetaPayload; due?: number; campaignId?: string; category?: Template['category']; otpId?: string; media?: { id: string; type: string };
+  text: string; source: Message['source']; payload: MetaPayload; due?: number; campaignId?: string; category?: Template['category']; otpId?: string;
+  media?: { id: string; type: string }; templateMediaId?: string;
 }) {
   const message = put<Message>(project, 'message', {
     id: uid(), contactId: contact.id, source: options.source, text: options.text, time: now(),
@@ -78,7 +96,7 @@ export function enqueueMessage(project: string, contact: Contact, options: {
   const priority = { otp: 0, inbox: 10, bot: 20, api: 25, campaign: 30 };
   const phoneNumberId = projectById(project)?.mode === 'live' ? credentials(project).phoneNumberId : undefined;
   enqueue(project, 'send', {
-    messageId: message.id, phone: contact.phone, payload: options.payload, otpId: options.otpId, phoneNumberId,
+    messageId: message.id, phone: contact.phone, payload: options.payload, otpId: options.otpId, phoneNumberId, templateMediaId: options.templateMediaId,
   },
     options.due || Date.now(), priority[options.source]);
   if (!options.campaignId) {
@@ -91,22 +109,36 @@ const progress: Partial<Record<Status, number>> = {
   queued: 0, sending: 1, accepted: 2, sent: 3, failed: 4, uncertain: 4, delivered: 5, read: 6,
 };
 
-export function setMessageStatus(project: string, id: string, status: Status, options: { providerId?: string; error?: string } = {}) {
+export function setMessageStatus(project: string, id: string, status: Status, options: { providerId?: string; error?: string; occurredAt?: string } = {}) {
   const old = get<Message>(project, 'message', id);
   if (!old || old.direction !== 'outbound' || old.status === 'cancelled') return;
   const correction = ['uncertain', 'failed'].includes(old.status) && ['sent', 'delivered', 'read'].includes(status);
   const outdated = (progress[status] ?? 0) < (progress[old.status] ?? 0) && !correction;
+  const time = options.occurredAt || now();
+  const times = {
+    sentAt: (status === 'sent' && options.occurredAt) || old.sentAt || (['accepted', 'sent', 'delivered', 'read'].includes(status) ? time : undefined),
+    deliveredAt: old.deliveredAt || (status === 'delivered' ? time : undefined),
+    readAt: old.readAt || (status === 'read' ? time : undefined),
+    failedAt: old.failedAt || (status === 'failed' ? time : undefined),
+  };
   if (outdated) {
-    if (options.providerId && !old.providerId) put(project, 'message', { ...old, providerId: options.providerId });
+    if ((options.providerId && !old.providerId) || (options.occurredAt &&
+      (times.sentAt !== old.sentAt || times.deliveredAt !== old.deliveredAt))) {
+      put(project, 'message', { ...old, sentAt: times.sentAt, deliveredAt: times.deliveredAt, providerId: old.providerId || options.providerId });
+    }
     return old;
   }
   if (old.status === status && (!options.providerId || options.providerId === old.providerId) && options.error === old.error) return old;
   const updated = put<Message>(project, 'message', {
-    ...old, status, providerId: options.providerId || old.providerId, error: options.error,
-    sentAt: old.sentAt || (['accepted', 'sent', 'delivered', 'read'].includes(status) ? now() : undefined),
+    ...old, status, providerId: options.providerId || old.providerId, error: options.error, ...times,
   });
   log(project, `Message ${status}`, [id, old.source, options.error].filter(Boolean).join(' · '),
     status === 'failed' ? 'error' : status === 'uncertain' ? 'warning' : ['delivered', 'read'].includes(status) ? 'success' : 'info');
+  if (old.status !== status && status !== 'sending') {
+    enqueueCallback(project, 'message.status', {
+      messageId: id, contactId: old.contactId, campaignId: old.campaignId, source: old.source, status, time, error: options.error,
+    });
+  }
   return updated;
 }
 
@@ -145,15 +177,23 @@ export function receiveMessage(project: string, sender: Contact | InboundContact
     id: uid(), contactId: contact.id, text, status: 'received', direction: 'inbound', source: 'inbox', providerId, time,
     ...(media ? { mediaId: media.id, mediaType: media.type } : {}),
   }, time);
+  const keyword = text.trim().replace(/[.!?]+$/, '').trim().toLowerCase();
+  const keywords = consentKeywords(project);
+  const optOut = keywords.optOut.includes(keyword);
+  const optIn = !optOut && keywords.optIn.includes(keyword);
   const next = put<Contact>(project, 'contact', {
     ...contact, unread: contact.unread + 1,
-    ...(time >= (contact.lastInbound || '') ? { lastInbound: time } : {}),
+    ...(time >= (contact.lastInbound || '') ? { lastInbound: time, archived: false } : {}),
     ...(time >= (contact.lastMessage || '') ? { lastMessage: time, lastText: inboxPreview(message) } : {}),
-    ...(/^(stop|unsubscribe|opt out)[.! ]*$/i.test(text.trim()) ? { optedIn: false } : {}),
+    ...(optOut || optIn && time >= (contact.lastInbound || '') ? { optedIn: optIn } : {}),
   });
-  if (contact.optedIn && !next.optedIn) log(project, 'Contact opted out', next.name, 'warning');
+  if (contact.optedIn !== next.optedIn) {
+    recordConsent(project, next, 'keyword');
+    log(project, next.optedIn ? 'Contact opted in' : 'Contact opted out', next.name, next.optedIn ? 'success' : 'warning');
+  }
   log(project, 'Message received', `${message.id} · ${next.name}`, 'success');
-  if (next.botPaused || time !== next.lastInbound || /^(stop|unsubscribe|opt out)[.! ]*$/i.test(text.trim())) return message;
+  enqueueCallback(project, 'message.inbound', { messageId: message.id, contactId: next.id, phone: next.phone, text, mediaType: media?.type, time });
+  if (next.botPaused || time !== next.lastInbound || optOut || optIn) return message;
   const rules = all<Flow>(project, 'flow').filter(flow => flow.enabled && flow.published?.steps.length);
   const normalized = text.trim().toLowerCase();
   const flow = rules.find(item => item.published!.keyword.trim() !== '*' && normalized.includes(item.published!.keyword.trim().toLowerCase()))
@@ -172,7 +212,8 @@ export function deliveryEvent(project: string, providerId: string, callbackId: s
     many<Message>(db.prepare("SELECT data FROM records WHERE project=? AND kind='message' AND json_extract(data,'$.providerId')=? LIMIT 1").all(project, providerId))[0];
   if (!match || (match.providerId && providerId !== match.providerId)) return;
   if (!db.prepare('INSERT OR IGNORE INTO webhook_events(project,id) VALUES(?,?)').run(project, [providerId, status, timestamp].join(':')).changes) return;
-  setMessageStatus(project, match.id, status, { providerId, error });
+  const ms = /^\d{1,11}$/.test(timestamp) ? Number(timestamp) * 1000 : Number.NaN;
+  setMessageStatus(project, match.id, status, { providerId, error, occurredAt: Number.isFinite(ms) ? new Date(ms).toISOString() : undefined });
 }
 
 function runBot(project: string, data: BotData) {
@@ -263,10 +304,29 @@ async function sendJob(job: Job, project: Project, data: SendData) {
   const phone = data.phone && contact.phone === data.phone ? data.phone : undefined;
   const whatsappUserId = !phone && message.source !== 'otp' && message.source !== 'api' ? contact.whatsappUserId : undefined;
   if (!phone && !whatsappUserId) return finishJob(job, data, 'failed', { error: 'The recipient address is unavailable or has changed.' });
+  let payload = data.payload;
+  if (data.templateMediaId) {
+    try {
+      const asset = await templateAssetForSend(project, data.templateMediaId);
+      const template = payload.template as { components: MetaPayload[] };
+      const header = { type: 'header', parameters: [{ type: asset.kind, [asset.kind]: {
+        id: asset.providerId, ...(asset.kind === 'document' ? { filename: asset.name } : {}),
+      } }] };
+      payload = { ...payload, template: { ...template, components: [header, ...template.components.filter(item => item.type !== 'header')] } };
+    } catch {
+      return finishJob(job, data, 'failed', { error: 'Meta could not upload the template attachment.' });
+    }
+    const latest = get<Contact>(project.id, 'contact', contact.id);
+    if (!latest || (message.category === 'MARKETING' || message.source === 'campaign') && !latest.optedIn ||
+        credentials(project.id).phoneNumberId !== config.phoneNumberId || latest.phone !== contact.phone ||
+        latest.whatsappUserId !== contact.whatsappUserId) {
+      return finishJob(job, data, 'failed', { error: 'Recipient consent, address or sender changed during the attachment upload.' });
+    }
+  }
   setMessageStatus(project.id, message.id, 'sending');
   try {
     const result = await graph<{ messages?: { id: string }[] }>(config, config.phoneNumberId + '/messages', 'POST', {
-      ...data.payload, ...(phone ? { to: phone } : { recipient: whatsappUserId }),
+      ...payload, ...(phone ? { to: phone } : { recipient: whatsappUserId }),
       messaging_product: 'whatsapp', biz_opaque_callback_data: message.id,
     });
     const providerId = result.messages?.[0]?.id;
@@ -297,6 +357,16 @@ async function sendJob(job: Job, project: Project, data: SendData) {
 
 export const queueMode = process.env.CRM_QUEUE_MODE === 'cron' ? 'cron' : 'continuous';
 
+export function queueHealth(project: string): QueueHealth {
+  const pending = db.prepare(`SELECT count(*) AS pending, count(CASE WHEN due<=? THEN 1 END) AS due, min(due) AS oldest
+    FROM jobs WHERE project=? AND state='pending'`).get(Date.now(), project) as { pending: number; due: number; oldest: number | null };
+  const run = db.prepare("SELECT value FROM app_settings WHERE key='last_queue_run'").get() as { value: string } | undefined;
+  const webhook = get<{ time: string }>(project, 'settings', 'last-webhook');
+  return { mode: queueMode, pending: pending.pending, due: pending.due,
+    ...(pending.due && pending.oldest ? { oldestDueAt: new Date(pending.oldest).toISOString() } : {}),
+    ...(run ? JSON.parse(run.value) as Pick<QueueHealth, 'lastRunAt' | 'lastRunProcessed'> : {}), lastWebhookAt: webhook?.time };
+}
+
 function recoverInterrupted() {
   const deadline = Date.now() - 120_000;
   const stale = "FROM jobs WHERE state='running' AND (started_at IS NULL OR started_at <= ?)";
@@ -318,10 +388,11 @@ function recoverInterrupted() {
 async function runJob(job: Job) {
   const project = projectById(job.project);
   if (!project) return removeJob(job.id);
-  let data: SendData | BotData | undefined;
+  let data: SendData | BotData | CallbackJob | undefined;
   try {
-    data = JSON.parse(decrypt(job.data)) as SendData | BotData;
+    data = JSON.parse(decrypt(job.data)) as SendData | BotData | CallbackJob;
     if (job.kind === 'send') await sendJob(job, project, data as SendData);
+    else if (job.kind === 'callback') await deliverCallback(project.id, job.id, job.attempts, data as CallbackJob);
     else transaction(() => { runBot(project.id, data as BotData); removeJob(job.id); });
   } catch (error) {
     if (job.kind === 'send' && data && 'messageId' in data) {
@@ -357,6 +428,8 @@ export async function runQueue() {
     await runJob(job);
     processed++;
   }
+  if (queueMode === 'cron') db.prepare("INSERT OR REPLACE INTO app_settings(key,value) VALUES('last_queue_run',?)")
+    .run(JSON.stringify({ lastRunAt: now(), lastRunProcessed: processed }));
   return processed;
 }
 

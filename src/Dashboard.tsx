@@ -4,7 +4,7 @@ import {
   LayoutGrid, MessageCircle, MessageSquareText, Send, Zap,
 } from 'lucide-react';
 import type { AnalystDay, ProjectData } from './model';
-import { Avatar, Button, Empty, PageTitle, Pill, Select, shortTime } from './ui';
+import { Avatar, Button, Empty, fullTime, PageTitle, Pill, Select, shortTime } from './ui';
 
 const number = new Intl.NumberFormat('en-IN');
 const dayLabel = (date: string, long = false) => new Date(`${date}T12:00:00Z`)
@@ -115,9 +115,10 @@ function TrafficChart({ series }: { series: AnalystDay[] }) {
 
 export type Navigate = (page: string, contact?: string, create?: boolean) => void;
 export function Dashboard({ data, navigate, days, setDays }: { data: ProjectData; navigate: Navigate; days: number; setDays: (days: number) => void }) {
-  const { project, stats, series } = data;
+  const { project, stats, series, queue } = data;
   const contacts = data.contacts.filter(item => item.lastMessage).sort((one, two) => (two.lastMessage || '').localeCompare(one.lastMessage || '')).slice(0, 4);
-  const unread = data.contacts.reduce((sum, contact) => sum + contact.unread, 0);
+  const unread = data.contacts.reduce((sum, contact) => sum + (contact.archived ? 0 : contact.unread), 0);
+  const late = queue.mode === 'cron' && (!queue.lastRunAt || Date.now() - Date.parse(queue.lastRunAt) > 150_000);
   const isDemo = project.mode === 'demo';
   const resolved = stats.delivered + stats.failed;
   const rate = resolved ? Math.round(100 * stats.delivered / resolved) + '%' : '—';
@@ -184,6 +185,14 @@ export function Dashboard({ data, navigate, days, setDays }: { data: ProjectData
         <div className="connection-status"><span className="quick-icon tile-green"><MessageCircle size={19} /></span><div><strong>WhatsApp Cloud API</strong>
           <small>{isDemo ? 'Preview messages are simulated' : project.connected ? 'Connected to your project' : 'Connect your business number'}</small></div>
           <Pill text={isDemo ? 'Demo' : project.connected ? 'Connected' : 'Offline'} tone={project.connected || isDemo ? 'green' : 'gray'} dot /></div>
+        <dl className="queue-health">
+          <div><dt>Queue</dt><dd>{queue.pending} pending · {queue.due} due</dd></div>
+          {queue.mode === 'cron' && <div><dt>Last scheduler run</dt><dd>
+            {queue.lastRunAt ? fullTime(queue.lastRunAt) : 'Waiting for first run'} {late && <Pill text="Check scheduler" tone="amber" />}
+          </dd></div>}
+          {queue.oldestDueAt && <div><dt>Oldest due</dt><dd>{fullTime(queue.oldestDueAt)}</dd></div>}
+          {!isDemo && <div><dt>Last Meta webhook</dt><dd>{queue.lastWebhookAt ? fullTime(queue.lastWebhookAt) : 'Waiting for an event'}</dd></div>}
+        </dl>
         <div className="connection-foot"><span><Clock3 size={13} /> Project settings</span><button type="button" onClick={() => navigate('settings')}>View setup <ArrowRight size={14} /></button></div>
       </section>
     </div>

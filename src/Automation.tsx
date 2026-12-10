@@ -1,10 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowLeft, ArrowUp, Bot, Clock3, Code2, Copy, Fingerprint, GitBranch, GripVertical, KeyRound, Link, MessageSquare, Plus, ShieldCheck, Tag, Trash2, UserRoundCheck, Zap } from 'lucide-react';
-import type { Flow, Settings as ConnectionSettings, Step, StepType } from './model';
+import type { Flow, OtpHistory, OtpProfile, Settings as ConnectionSettings, Step, StepType } from './model';
 import { templateParameters } from './model';
 import type { PageProps } from './WorkspacePages';
 import { ParameterFields } from './Inbox';
-import { api, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, NewButton, PageTitle, Pill, Select, StatusPill } from './ui';
+import { api, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, NewButton, PageTitle, Pill, SearchBox, Select, StatusPill } from './ui';
 
 const stepChoices = [
   { key: 'reply', label: 'Send reply', icon: MessageSquare, tone: 'violet' },
@@ -24,7 +24,8 @@ export function Bots({ data, refresh, notify, startNew }: PageProps & { startNew
   const [error, setError] = useState('');
   const [dragging, setDragging] = useState<string>();
   const root = base(data.project.id);
-  const templates = data.templates.filter(item => item.category !== 'AUTHENTICATION' && item.status === 'APPROVED' && item.supportsTextBody !== false);
+  const templates = data.templates.filter(item => item.category !== 'AUTHENTICATION' && item.status === 'APPROVED' && item.supportsTextBody !== false &&
+    !item.mediaHeader && !item.urlButtons?.length);
   function edit(flow?: Flow) {
     setError('');
     setDraft(flow ? structuredClone(flow) : newFlow());
@@ -162,9 +163,48 @@ export function Otp({ data, refresh, notify }: PageProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [action, setAction] = useState<'send' | 'verify'>('send');
+  const [defaultTemplate, setDefaultTemplate] = useState('');
+  const [profileError, setProfileError] = useState('');
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historySearch, setHistorySearch] = useState('');
+  const [history, setHistory] = useState<{ items: OtpHistory[]; hasMore: boolean }>({ items: [], hasMore: false });
+  const [historyError, setHistoryError] = useState('');
   const templates = data.templates.filter(item => item.category === 'AUTHENTICATION' && item.status === 'APPROVED');
   const selectedTemplate = templates.find(item => item.id === template);
   const messageId = request?.messageId;
+  useEffect(() => {
+    let active = true;
+    void api<OtpProfile | null>(root + '/otp/profile').then(profile => {
+      if (active && profile) { setDefaultTemplate(profile.templateId); setTemplate(profile.templateId); setParams(profile.params); }
+    }).catch(issue => { if (active) setProfileError(issue.message); });
+    return () => { active = false; };
+  }, [root]);
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const url = root + '/otp/history?' + new URLSearchParams({ search: historySearch, page: String(historyPage) });
+    async function load() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const result = await api<typeof history>(url);
+        if (active) { setHistory(result); setHistoryError(''); }
+      } catch (issue) { if (active) setHistoryError((issue as Error).message); }
+      finally { pending = false; }
+    }
+    const debounce = setTimeout(load, 180);
+    const timer = setInterval(load, 3500);
+    return () => { active = false; clearTimeout(debounce); clearInterval(timer); };
+  }, [root, historyPage, historySearch, messageId, verified]);
+  async function saveProfile(clear = false) {
+    setSavingProfile(true); setProfileError('');
+    try {
+      const saved = await api<OtpProfile | null>(root + '/otp/profile', 'PUT', { templateId: clear ? '' : template, params });
+      setDefaultTemplate(saved?.templateId || '');
+      notify(saved ? 'Default OTP profile saved.' : 'Default OTP profile cleared.');
+    } catch (issue) { setProfileError((issue as Error).message); } finally { setSavingProfile(false); }
+  }
   useEffect(() => {
     if (!messageId) return;
     let current = true;
@@ -216,6 +256,14 @@ export function Otp({ data, refresh, notify }: PageProps) {
           </>}
           {action === 'send' && <ErrorText error={error} />}<FormActions label="Send OTP" loading={busy} />
         </form>
+        <div className="profile-controls">
+          <div className="form-actions">
+            <Button disabled={!selectedTemplate || savingProfile} onClick={() => void saveProfile()}>Save as OTP default</Button>
+            {defaultTemplate && <Button tone="ghost" disabled={savingProfile} onClick={() => void saveProfile(true)}>Clear default</Button>}
+          </div>
+          {defaultTemplate && <p className="form-hint">The integration can send OTP using this default template and its saved extra parameters.</p>}
+          <ErrorText error={profileError} />
+        </div>
       </section>
       <section className="card settings-card">
         <div className="settings-heading"><span className="metric-icon tile-green"><ShieldCheck size={20} /></span><div><h3>Verify a code</h3><p>Confirm the recipient received their code.</p></div></div>
@@ -231,6 +279,22 @@ export function Otp({ data, refresh, notify }: PageProps) {
           </form>}
       </section>
     </div>
+    <section className="card list-card otp-history">
+      <div className="card-head"><div><h3>OTP history</h3><p>Delivery and verification are tracked separately.</p></div></div>
+      <div className="list-toolbar"><SearchBox value={historySearch} onChange={value => { setHistorySearch(value); setHistoryPage(1); }}
+        placeholder="Search phone or request ID" /></div>
+      <ErrorText error={historyError} />
+      {history.items.length ? <div className="table-wrap"><table><thead>
+        <tr><th>Recipient</th><th>Request</th><th>Delivery</th><th>Verification</th><th>Requested</th><th>Verified</th></tr></thead>
+        <tbody>{history.items.map(item => <tr key={item.id}><td>+{item.phone}</td><td><code>{item.id}</code></td>
+          <td>{item.delivery ? <StatusPill status={item.delivery} /> : '—'}{item.error && <small>{item.error}</small>}</td>
+          <td><StatusPill status={item.status} /></td><td>{fullTime(item.created)}</td><td>{item.verifiedAt ? fullTime(item.verifiedAt) : '—'}</td>
+        </tr>)}</tbody></table></div> : <Empty icon={<KeyRound size={21} />} title="No OTP requests found" text="New requests appear here after sending." />}
+      {(historyPage > 1 || history.hasMore) && <div className="list-foot form-actions">
+        <Button disabled={historyPage === 1} onClick={() => setHistoryPage(page => page - 1)}>Previous</Button>
+        <Button disabled={!history.hasMore} onClick={() => setHistoryPage(page => page + 1)}>Next</Button>
+      </div>}
+    </section>
   </>;
 }
 
@@ -245,6 +309,8 @@ export function Settings({ data, refresh, notify, openDeveloperDocs }: PageProps
   const [accessToken, setAccessToken] = useState('');
   const [appSecret, setAppSecret] = useState('');
   const [newKey, setNewKey] = useState('');
+  const [newCallbackSecret, setNewCallbackSecret] = useState('');
+  const [callbackUrl, setCallbackUrl] = useState('');
   const [rotate, setRotate] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -253,7 +319,7 @@ export function Settings({ data, refresh, notify, openDeveloperDocs }: PageProps
   const integration = window.location.origin + '/api/integrations/' + data.project.id;
   async function load() {
     const result = await api<ConnectionSettings>(root + '/settings');
-    setSettings(result); setPhoneNumberId(result.phoneNumberId); setWabaId(result.wabaId); setVersion(result.graphVersion);
+    setSettings(result); setPhoneNumberId(result.phoneNumberId); setWabaId(result.wabaId); setVersion(result.graphVersion); setCallbackUrl(result.callbackUrl || '');
   }
   useEffect(() => { void load().catch(issue => setError(issue.message)); }, [root]);
   async function work(action: string, handler: () => Promise<void>) {
@@ -313,6 +379,20 @@ export function Settings({ data, refresh, notify, openDeveloperDocs }: PageProps
           </div>
         </div>
       </section>
+      <section className="card settings-card">
+        <div className="settings-heading"><span className="metric-icon tile-blue"><Link size={20} /></span><div>
+          <h3>Outbound integration webhook</h3><p>Send signed incoming-message, delivery and OTP verification events to your server.</p>
+        </div></div>
+        <form className="settings-form" onSubmit={event => { event.preventDefault(); void work('callback', async () => {
+          const result = await api<{ callbackUrl?: string; secret?: string }>(root + '/settings/callback', 'PUT', { url: callbackUrl });
+          setNewCallbackSecret(result.secret || ''); await load(); notify(result.callbackUrl ? 'Integration webhook saved.' : 'Integration webhook disabled.');
+        }); }}>
+          <Field label="Integration callback URL" hint="Public HTTPS URL. Clear this field to disable callbacks. Saving a URL issues a new signing secret.">
+            <input type="url" value={callbackUrl} onChange={event => setCallbackUrl(event.target.value)} />
+          </Field>
+          <FormActions label="Save integration webhook" loading={busy === 'callback'} />
+        </form>
+      </section>
     </div>
     {rotate && <Modal title={settings?.hasApiKey ? 'Rotate project API key' : 'Generate project API key'} onClose={() => setRotate(false)}>
       <div className="modal-form"><p>{settings?.hasApiKey ? 'Rotating revokes the current key immediately. Update connected integrations with the new key.' : 'Copy the new key into your server’s secret manager. RelayDesk shows it once.'}</p>
@@ -327,6 +407,13 @@ export function Settings({ data, refresh, notify, openDeveloperDocs }: PageProps
       <div className="modal-form"><div className="copy-row"><Field label="Key"><input readOnly value={newKey} /></Field>
         <IconButton label="Copy API key" onClick={() => void copy(newKey)}><Copy size={17} /></IconButton></div>
         <p className="form-hint">Keep this key in your server’s secrets.</p><div className="form-actions"><Button onClick={() => setNewKey('')}>Done</Button></div></div>
+    </Modal>}
+    {newCallbackSecret && <Modal title="Webhook signing secret" onClose={() => setNewCallbackSecret('')}>
+      <div className="modal-form"><div className="copy-row"><Field label="Signing secret"><input readOnly value={newCallbackSecret} /></Field>
+        <IconButton label="Copy signing secret" onClick={() => void copy(newCallbackSecret)}><Copy size={17} /></IconButton></div>
+        <p className="form-hint">Store this value on your server to verify webhook signatures. It is shown once.</p>
+        <div className="form-actions"><Button onClick={() => setNewCallbackSecret('')}>Done</Button></div>
+      </div>
     </Modal>}
   </>;
 }

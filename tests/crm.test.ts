@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import type { Contact, Message, Project, ProjectData, Settings, Template } from '../src/model';
+import type { CampaignAudience, ConsentEvent, Contact, Message, OtpHistory, Project, ProjectData, Settings, Template } from '../src/model';
 
 async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   for (let index = 0; index < 65; index++) {
@@ -86,6 +86,13 @@ async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueM
   }
   return {
     raw, request, restart: async () => { await stop(); await start(); }, close,
+    async callbacks() {
+      const data = await readFile(join(directory, 'callback-test.ndjson'), 'utf8').catch(error => {
+        if (error.code === 'ENOENT') return '';
+        throw error;
+      });
+      return data.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { body: string; headers: Record<string, string> });
+    },
     async runQueueOnce() {
       return promisify(execFile)(process.execPath, ['--import', 'tsx', 'server/index.ts', '--queue-once'], {
         env: { ...process.env, CRM_DATA_DIR: directory, CRM_DEMO: '1', CRM_QUEUE_MODE: 'cron', CRM_MASTER_KEY: undefined },
@@ -303,6 +310,51 @@ test('shared hosting sends OTP and inbox replies immediately and drains broadcas
   } finally { await env.close(); }
 });
 
+test('campaign review excludes unconsented or duplicate numbers and detects audience changes', async () => {
+  const env = await fixture('demo');
+  try {
+    const { request, raw } = env;
+    const project = await request<Project>('/projects', 'POST', { name: 'Reviewed campaigns' });
+    const path = '/projects/' + project.id;
+    const alice = await request<Contact>(path + '/contacts', 'POST', { phone: '+12025550111', name: 'Alice', tags: ['Customers'], optedIn: true });
+    const bob = await request<Contact>(path + '/contacts', 'POST', { phone: '+12025550112', name: 'Bob', tags: ['Customers'] });
+    const template = await request<Template>(path + '/templates', 'POST', {
+      name: 'order_update', body: 'Hi {{1}}', category: 'UTILITY', language: 'en',
+    });
+    const choice = {
+      templateId: template.id, tags: ['Customers'], params: ['{{name}}'],
+      phones: [alice.phone, bob.phone, '+12025550119', 'invalid'],
+    };
+    const filtered = await request<CampaignAudience & { message: string }>(path + '/campaigns/preview', 'POST', choice);
+    assert.deepEqual(filtered.counts, { eligible: 1, opted_out: 1, duplicate: 2, unknown: 1, invalid: 1 });
+    assert.equal(filtered.message, 'Hi Alice');
+    const changed = { ...choice, name: 'Consent check', audienceRevision: filtered.revision };
+    await request(path + '/contacts/' + alice.id, 'PATCH', { optedIn: false });
+    assert.equal((await raw(path + '/campaigns', 'POST', changed)).status, 409);
+    assert.equal((await raw(path + '/campaigns/test', 'POST', { ...choice, contactId: alice.id })).status, 409);
+
+    await request(path + '/consent', 'PUT', { optIn: ['START!'], optOut: ['STOP', 'leave'] });
+    await request(path + '/simulate', 'POST', { contactId: alice.id, text: 'Start!' });
+    await request(path + '/contacts/' + bob.id, 'PATCH', { notes: 'Private note about the account.', archived: true });
+    const history = await request<{ events: ConsentEvent[] }>(path + '/consent?contactId=' + alice.id);
+    assert.deepEqual(history.events.map(event => [event.source, event.optedIn]), [['keyword', true], ['owner', false], ['owner', true]]);
+    const tested = await request<Message>(path + '/campaigns/test', 'POST', { ...choice, contactId: alice.id });
+    assert.equal(tested.contactId, alice.id);
+    const campaign = await request<{ id: string; total: number }>(path + '/campaigns', 'POST', changed);
+    assert.equal(campaign.total, 1);
+    const campaignPath = path + '/campaigns/' + campaign.id;
+    const reports = await poll(() => request<Message[]>(campaignPath + '/messages'), items => items[0]?.status === 'delivered');
+    assert.equal(reports[0].contactId, alice.id);
+    const csv = await raw(campaignPath + '/export').then(response => response.text());
+    assert.match(csv, /Delivered UTC/);
+    assert.match(csv, /"Alice","12025550111","delivered"/);
+    assert.doesNotMatch(csv, /Bob/);
+    const exported = await raw(path + '/contacts/export').then(response => response.text());
+    assert.match(exported, /"Bob","12025550112","no","Customers"/);
+    assert.doesNotMatch(exported, /Private note/);
+  } finally { await env.close(); }
+});
+
 test('managed cron drains the live web database only with its queue token', async () => {
   const queueToken = 'a'.repeat(64);
   const env = await fixture('live', undefined, 'cron', queueToken);
@@ -347,6 +399,8 @@ test('server-to-server OTP enforces project keys, wrong-code limits and single u
     const currentKey = await rotate();
     const headers = { Authorization: 'Bearer ' + currentKey.key };
     const payload = { phone: '+1 202 555 0110', templateId: template.id };
+    await request(projectPath + '/otp/profile', 'PUT', { templateId: template.id, params: [] });
+    assert.equal((await request<{ templateId: string }>(projectPath + '/otp/profile')).templateId, template.id);
     const issue = () => request<{ requestId: string; messageId: string; demoCode: string }>(integrationPath + '/otp', 'POST', payload, headers);
     assert.equal((await raw(integrationPath + '/otp', 'POST', payload)).status, 401);
     assert.equal((await raw(integrationPath + '/otp', 'POST', payload, { Authorization: 'Bearer ' + oldKey.key })).status, 401);
@@ -360,13 +414,23 @@ test('server-to-server OTP enforces project keys, wrong-code limits and single u
     for (let attempt = 0; attempt < 5; attempt++) assert.equal((await verify(otp.requestId, wrongCode)).status, 400);
     assert.equal((await verify(otp.requestId, otp.demoCode)).status, 400);
 
-    const another = await request<{ requestId: string; demoCode: string }>(integrationPath + '/otp', 'POST', {
-      ...payload, phone: '+1 202 555 0111',
+    const another = await request<{ requestId: string; messageId: string; demoCode: string }>(integrationPath + '/otp', 'POST', {
+      phone: '+1 202 555 0111',
     }, headers);
+    await poll(() => request<{ status: string }>(integrationPath + '/messages/' + another.messageId, 'GET', undefined, headers),
+      state => state.status === 'delivered');
     const verifications = await Promise.all([
       verify(another.requestId, another.demoCode), verify(another.requestId, another.demoCode),
     ]);
     assert.deepEqual(verifications.map(response => response.status).sort(), [200, 400]);
+    const history = await request<{items: OtpHistory[]}>(projectPath + '/otp/history?search=' + another.requestId);
+    assert.equal(history.items.length, 1);
+    assert.equal(history.items[0].delivery, 'delivered');
+    assert.equal(history.items[0].status, 'verified');
+    assert.ok(history.items[0].verifiedAt);
+    assert.equal('digest' in history.items[0], false);
+    assert.equal('code' in history.items[0], false);
+    assert.equal('demoCode' in history.items[0], false);
 
     const expiring = await request<{ requestId: string; demoCode: string; messageId: string }>(integrationPath + '/otp', 'POST', {
       ...payload, phone: '+1 202 555 0113',
@@ -375,6 +439,73 @@ test('server-to-server OTP enforces project keys, wrong-code limits and single u
       state => state.status === 'delivered');
     env.expireOtp(expiring.requestId);
     assert.equal((await verify(expiring.requestId, expiring.demoCode)).status, 400);
+  } finally { await env.close(); }
+});
+
+test('Meta template submission and rich utility delivery preserve button indexes, timestamps and signed callbacks', async () => {
+  const env = await fixture('live');
+  try {
+    const { request, raw } = env;
+    await request('/setup', 'POST', { password: 'a-long-owner-password' }, { 'x-setup-token': 'test-bootstrap-key' });
+    const project = await request<Project>('/projects', 'POST', { name: 'Rich WhatsApp' });
+    const root = '/projects/' + project.id;
+    const integration = '/integrations/' + project.id;
+    const appSecret = 'test-app-secret';
+    await request(root + '/settings', 'PUT', { phoneNumberId: '123451234512', wabaId: '321321321321',
+      graphVersion: 'v24.0', accessToken: 'test-token', appSecret });
+    await request(root + '/settings/check', 'POST');
+    const submitted = await request<Template>(root + '/templates', 'POST', {
+      name: 'submit_review', category: 'UTILITY', language: 'en', body: 'Order {{1}} is ready.', examples: ['R-47'],
+    });
+    assert.equal(submitted.status, 'PENDING');
+    assert.deepEqual(await request(root + '/templates/sync', 'POST'), { count: 1 });
+    const synced = (await request<ProjectData>(root)).templates.find(item => item.id === '555004')!;
+    assert.equal(synced.mediaHeader, 'document');
+    assert.deepEqual(synced.urlButtons?.map(button => button.index), [1]);
+    const api = await request<{key: string}>(root + '/settings/api-key', 'POST');
+    const headers = { Authorization: 'Bearer ' + api.key };
+    const path = root + '/settings/callback';
+    assert.equal((await raw(path, 'PUT', { url: 'http://example.com/callback' })).status, 400);
+    assert.equal((await raw(path, 'PUT', { url: 'https://127.0.0.1/callback' })).status, 400);
+    await request(path, 'PUT', { url: 'https://private.test.example/callback' });
+    const payload = {
+      phone: '+919000012345', templateId: synced.id, params: ['R-47'], urlParams: ['R-47'], eventId: 'rich-first',
+    };
+    assert.equal((await raw(integration + '/messages', 'POST', payload, headers)).status, 400);
+    const file = { name: 'invoice.pdf', mime: 'application/pdf', contents: Buffer.from('%PDF-1.4\nSynthetic test\n').toString('base64') };
+    assert.equal((await raw(integration + '/template-media', 'POST', file)).status, 401);
+    const asset = await request<{id: string}>(integration + '/template-media', 'POST', file, headers);
+    const delivery = await request<{id: string}>(integration + '/messages', 'POST', { ...payload, mediaId: asset.id }, headers);
+    const getMessage = (id: string) => request<Message>(integration + '/messages/' + id, 'GET', undefined, headers);
+    await poll(() => getMessage(delivery.id), message => message.status === 'accepted');
+    assert.equal((await env.callbacks()).length, 0);
+    const callback = await request<{secret: string}>(path, 'PUT', { url: 'https://callback.test.example/receive' });
+    assert.equal('callbackSecret' in await request<Settings>(root + '/settings'), false);
+    const sent = await request<{id: string}>(integration + '/messages', 'POST', { ...payload, eventId: 'rich-second', mediaId: asset.id }, headers);
+    assert.equal((await raw(integration + '/messages', 'POST', { ...payload, urlParams: ['different'], eventId: 'rich-second', mediaId: asset.id }, headers)).status, 409);
+    await poll(() => getMessage(sent.id), message => message.status === 'accepted');
+    const providerId = 'wamid.mock.' + sent.id;
+    const occurred = Math.floor(Date.now() / 1000);
+    const webhook = { entry: [{ changes: [{ field: 'messages', value: {
+      metadata: { phone_number_id: '123451234512' },
+      statuses: [{ id: providerId, status: 'read', timestamp: String(occurred), biz_opaque_callback_data: sent.id },
+        { id: providerId, status: 'delivered', timestamp: String(occurred - 1), biz_opaque_callback_data: sent.id }],
+    } }] }] };
+    const signature = 'sha256=' + createHmac('sha256', appSecret).update(JSON.stringify(webhook)).digest('hex');
+    assert.equal((await raw('/webhooks/whatsapp', 'POST', webhook, { 'X-Hub-Signature-256': signature })).status, 200);
+    const delivered = await getMessage(sent.id);
+    assert.equal(delivered.status, 'read');
+    assert.equal(delivered.readAt, new Date(occurred * 1000).toISOString());
+    assert.equal(delivered.deliveredAt, new Date((occurred - 1) * 1000).toISOString());
+    const events = await poll(env.callbacks, items => items.length >= 2);
+    for (const event of events) {
+      const expected = 'sha256=' + createHmac('sha256', callback.secret)
+        .update(event.headers['X-RelayDesk-Timestamp'] + '.' + event.body).digest('hex');
+      assert.equal(event.headers['X-RelayDesk-Signature'], expected);
+      assert.equal(JSON.parse(event.body).data.messageId, sent.id);
+    }
+    assert.equal(JSON.parse(events.at(-1)!.body).data.status, 'read');
+    assert.ok((await request<ProjectData>(root)).queue.lastWebhookAt);
   } finally { await env.close(); }
 });
 

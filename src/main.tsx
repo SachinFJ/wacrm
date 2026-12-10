@@ -2,14 +2,14 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client';
 import {
   Activity, ArrowRight, Bot, Boxes, ChevronDown, ChevronRight, CircleHelp, Code2, FileText, FlaskConical,
-  KeyRound, LayoutGrid, LockKeyhole, LogOut, Menu, MessageSquareText, Plus, Send, Settings2, UsersRound, X,
+  KeyRound, LayoutGrid, LockKeyhole, LogOut, Menu, MessageSquareText, Plus, Send, Settings2, ShieldCheck, UsersRound, X,
 } from 'lucide-react';
 import { Bots, Otp, Settings } from './Automation';
 import { Dashboard } from './Dashboard';
 import { DeveloperDocs } from './DeveloperDocs';
 import { Inbox } from './Inbox';
 import type { Project, ProjectData } from './model';
-import { ActivityLog, Campaigns, Contacts, Templates } from './WorkspacePages';
+import { ActivityLog, Campaigns, Consent, Contacts, Templates } from './WorkspacePages';
 import { api, Avatar, base, Button, Empty, ErrorText, Field, FormActions, IconButton, Modal, SuccessMark } from './ui';
 import './styles.css';
 
@@ -26,6 +26,7 @@ const nav = [
     { key: 'otp', label: 'OTP & verification', icon: KeyRound },
   ] },
   { label: 'Management', pages: [
+    { key: 'consent', label: 'Consent', icon: ShieldCheck },
     { key: 'activity', label: 'Activity log', icon: Activity },
     { key: 'settings', label: 'Settings', icon: Settings2 },
     { key: 'developer-docs', label: 'Developer docs', icon: Code2 },
@@ -91,7 +92,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   selected.current = { active, days };
   const navEntry = allPages.find(item => item.key === page)!;
   const project = projects.find(item => item.id === active);
-  const unread = data?.contacts.reduce((total, item) => total + item.unread, 0) || 0;
+  const unread = data?.contacts.reduce((total, item) => total + (item.archived ? 0 : item.unread), 0) || 0;
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const profileMenuRef = useRef<HTMLDivElement>(null);
 
@@ -226,6 +227,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
             {page === 'templates' && <Templates {...props} openSettings={() => navigate('settings')} />}
             {page === 'bots' && <Bots {...props} startNew={startNew} />}
             {page === 'otp' && <Otp {...props} />}
+            {page === 'consent' && <Consent {...props} />}
             {page === 'activity' && <ActivityLog {...props} />}
             {page === 'settings' && <Settings {...props} openDeveloperDocs={() => navigate('developer-docs')} />}
             {page === 'developer-docs' && <DeveloperDocs {...props} openSettings={() => navigate('settings')} />}

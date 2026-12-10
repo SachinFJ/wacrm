@@ -64,6 +64,21 @@ try {
   await page.getByLabel('Message', { exact: true }).fill('Thanks for contacting us.');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await page.locator('.message-text').getByText('Thanks for contacting us.', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Contact details' }).click();
+  await page.getByLabel('Private contact notes').fill('Prefers morning appointments.');
+  await page.getByRole('button', { name: 'Save notes' }).click();
+  await page.getByText('Contact updated.', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'Saved replies' }).click();
+  await page.getByLabel('Reply name').fill('Hours');
+  await page.getByLabel('Reply text').fill('We open at nine.');
+  await page.getByRole('button', { name: 'Save reply' }).click();
+  await page.getByRole('button', { name: 'Use reply' }).click();
+  assert.equal(await page.getByLabel('Message', { exact: true }).inputValue(), 'We open at nine.');
+  await page.getByRole('button', { name: 'Archive conversation', exact: true }).click();
+  await page.getByRole('button', { name: 'Archived', exact: true }).click();
+  await page.getByRole('button', { name: 'Restore conversation', exact: true }).click();
+  await page.getByRole('button', { name: 'All chats', exact: true }).click();
 
   await go('Overview');
   await page.getByRole('button', { name: /Build a bot/ }).click();
@@ -110,9 +125,18 @@ try {
   await page.getByLabel('Template', { exact: true }).selectOption({ label: 'service_offer · en' });
   await page.getByLabel('Parameter {{1}}').fill('{{name}}');
   await page.getByLabel('Audience tag').selectOption({ label: 'Service' });
+  await page.getByRole('button', { name: 'Preview audience', exact: true }).click();
+  const review = page.getByRole('dialog', { name: 'Review campaign' });
+  await review.getByText('1 eligible', { exact: true }).waitFor();
+  await review.getByText('Hi Ayesha Rao, we have a new service offer.', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Queue campaign', exact: true }).click();
   await page.getByRole('button', { name: 'View Service reminder campaign' }).click();
   await page.getByRole('dialog').getByText('Ayesha Rao', { exact: true }).waitFor();
+  await page.getByRole('dialog').getByLabel('Recipient status').selectOption('failed');
+  await page.getByRole('dialog').getByText('No matching recipients.', { exact: true }).waitFor();
+  const campaignDownload = page.waitForEvent('download');
+  await page.getByRole('link', { name: 'Export report' }).click();
+  assert.equal((await campaignDownload).suggestedFilename(), 'relaydesk-campaign.csv');
   await page.getByRole('button', { name: 'Close', exact: true }).click();
   await page.getByRole('button', { name: 'New campaign', exact: true }).click();
   await page.getByLabel('Campaign name').fill('Cancel this campaign');
@@ -123,17 +147,20 @@ try {
     return new Date(due.getTime() - due.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
   });
   await page.getByLabel('Schedule for').fill(localSchedule);
+  await page.getByRole('button', { name: 'Preview audience', exact: true }).click();
   await page.getByRole('button', { name: 'Schedule campaign', exact: true }).click();
   await page.getByRole('button', { name: 'View Cancel this campaign campaign' }).click();
   await page.getByRole('button', { name: 'Cancel queued messages', exact: true }).click();
   await page.getByRole('button', { name: 'Confirm cancellation', exact: true }).click();
-  await page.getByRole('dialog').getByRole('row', { name: /Ayesha Rao cancelled/i }).waitFor();
+  await page.getByRole('dialog').getByRole('row', { name: /Ayesha Rao.*cancelled/i }).waitFor();
   await page.getByRole('button', { name: 'Close', exact: true }).click();
 
   await go('OTP & verification');
   await page.getByLabel('WhatsApp number').fill('919000090341');
   await page.getByLabel('Authentication template').selectOption({ label: 'login_code · en' });
   await page.getByLabel('Parameter {{2}}').fill('support@example.com');
+  await page.getByRole('button', { name: 'Save as OTP default' }).click();
+  await page.getByText('Default OTP profile saved.', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Send OTP', exact: true }).click();
   const demoCode = page.locator('.feedback strong');
   await demoCode.waitFor();
@@ -142,7 +169,15 @@ try {
   await page.getByLabel('OTP delivery status').getByText('Delivered', { exact: true }).waitFor();
   await page.getByLabel('Six-digit code').fill(code);
   await page.getByRole('button', { name: 'Verify code', exact: true }).click();
-  await page.getByText('Verified', { exact: true }).waitFor();
+  await page.locator('.otp-history tbody').getByText('Verified', { exact: true }).waitFor();
+  await page.getByRole('textbox', { name: 'Search phone or request ID' }).fill('919000090341');
+  await page.locator('.otp-history tbody').getByText('+919000090341', { exact: true }).waitFor();
+
+  await go('Consent');
+  await page.getByLabel('Opt-in keywords').fill('start, subscribe');
+  await page.getByRole('button', { name: 'Save keywords', exact: true }).click();
+  await page.getByText('Consent keywords saved.', { exact: true }).waitFor();
+  await page.getByRole('row', { name: /Ayesha Rao.*Opted in.*Owner/i }).waitFor();
 
   await go('Activity log');
   await page.getByText('OTP verified', { exact: true }).waitFor();

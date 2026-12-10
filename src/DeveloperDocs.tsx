@@ -122,6 +122,8 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
     phone,
     templateId: utility?.id || 'REPLACE_WITH_UTILITY_TEMPLATE_ID',
     params: parameters.map((parameter, index) => /^\d+$/.test(parameter) ? 'example-' + (index + 1) : 'example-' + parameter),
+    ...(utility?.mediaHeader ? { mediaId: 'REPLACE_WITH_UPLOADED_MEDIA_ID' } : {}),
+    ...(utility?.urlButtons?.length ? { urlParams: utility.urlButtons.map((_button, index) => 'example-' + (index + 1)) } : {}),
     eventId: 'order-123-confirmed',
   };
   const env = `export RELAYDESK_BASE_URL='${baseUrl}'\nexport RELAYDESK_API_KEY='REPLACE_WITH_PROJECT_API_KEY'`;
@@ -181,6 +183,7 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
           {authentication.map(template => <option key={template.id} value={template.id}>{template.name} · {template.language}</option>)}
         </Select></Field> : <p>Sync an approved authentication template to insert its ID into the example.</p>}
         {otpParameters.length > 0 && <p>RelayDesk fills the first parameter with the OTP. Supply the remaining template values in <code>params</code>.</p>}
+        <p>Set a default in <strong>OTP &amp; verification</strong> to issue requests with just <code>phone</code>. The OTP history tracks delivery and verification separately.</p>
         <p>Store <code>requestId</code> with your application’s login attempt. Codes expire after five minutes. Wait 60 seconds between requests and allow up to five codes per recipient per hour in this project. A new code replaces the previous one.</p>
         {project.mode === 'demo' && <p className="form-hint"><code>demoCode</code> appears in demo responses only.</p>}
       </Endpoint>
@@ -194,12 +197,13 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
 
       <Endpoint id="docs-send-utility" title="Send utility message" method="POST" path="/messages" status="202 Accepted" copy={copy}
         request={example(language, '/messages', 'message', utilityBody)} response={{ id: messageId, status: 'queued' }}>
-        <p>Queue an order update, appointment reminder or similar notification using an approved utility template with supported text parameters.</p>
+        <p>Queue an order update, appointment reminder or similar notification using an approved utility template.</p>
         {utilities.length ? <Field label="Utility template"><Select value={utility?.id} onChange={event => setUtilityId(event.target.value)}>
           {utilities.map(template => <option key={template.id} value={template.id}>{template.name} · {template.language}</option>)}
         </Select></Field> : <p>Sync an approved utility template with supported text parameters to insert its ID into the example.</p>}
         <p>Send substituted text values in <code>params</code> in the order shown by the template. Omit <code>params</code> or send <code>[]</code> for a template without variables.</p>
         {parameters.length > 0 && <p className="docs-parameters"><strong>Parameter order</strong>{parameters.map(parameter => <code key={parameter}>{'{{' + parameter + '}}'}</code>)}</p>}
+        <p>For a media header, <code>POST /template-media</code> with <code>name</code>, <code>mime</code> and base64 <code>contents</code>, then use the returned ID as <code>mediaId</code>. Use <code>urlParams</code> for dynamic URL suffixes in button order.</p>
         <p>Use a stable, project-unique <code>eventId</code> for each notification, up to 150 characters. Retry the same notification with the original ID to receive its existing message ID.</p>
       </Endpoint>
 
@@ -207,9 +211,17 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
         request={example(language, '/messages/' + messageId, 'delivery')}
         response={{ id: messageId, status: 'delivered', time: exampleTime }}>
         <p>Use <code>messageId</code> from an OTP response or <code>id</code> from a utility response. A <code>202</code> send response means the request was queued. Poll this endpoint to track delivery.</p>
-        <p><code>time</code> is the message’s creation timestamp. <code>error</code> is included when a failure detail is available.</p>
+        <p><code>time</code> is the creation timestamp. <code>sentAt</code>, <code>deliveredAt</code> and <code>readAt</code> are included as available.</p>
         <dl className="docs-states">{statuses.map(([state, detail]) => <div key={state}><dt><code>{state}</code></dt><dd>{detail}</dd></div>)}</dl>
       </Endpoint>
+
+      <section className="card docs-section">
+        <div className="docs-detail">
+          <h2>Receive signed events</h2>
+          <p>Configure an outbound integration webhook in Settings to receive <code>message.inbound</code>, <code>message.status</code> and <code>otp.verified</code> events.</p>
+          <p>Verify <code>X-RelayDesk-Signature</code> using HMAC-SHA256 with the signing secret and the raw payload prefixed by the <code>X-RelayDesk-Timestamp</code> value and a period. Deduplicate using the event ID.</p>
+        </div>
+      </section>
 
       <section className="card docs-section" aria-labelledby="docs-errors">
         <div className="docs-columns">

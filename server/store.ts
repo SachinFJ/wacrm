@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { resolve } from 'node:path';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { Contact, Log, Project } from '../src/model';
+import type { ConsentEvent, ConsentKeywords, Contact, Log, Project } from '../src/model';
 
 export const demo = process.env.CRM_DEMO === '1';
 const dataDir = resolve(process.env.CRM_DATA_DIR || (process.env.CRM_QUEUE_MODE === 'cron' ? resolve(homedir(), '.relaydesk') : 'data'));
@@ -168,6 +168,8 @@ export interface Credentials {
   accessToken?: string;
   appSecret?: string;
   apiKeyHash?: string;
+  callbackUrl?: string;
+  callbackSecret?: string;
 }
 export function credentials(project: string): Credentials {
   const row = db.prepare('SELECT data FROM credentials WHERE project=?').get(project) as Row | undefined;
@@ -182,8 +184,20 @@ export function saveCredentials(project: string, value: Credentials) {
 export function contactByPhone(project: string, phone: string) {
   return decode<Contact>(db.prepare("SELECT data FROM records WHERE project=? AND kind='contact' AND json_extract(data,'$.phone')=?").get(project, phone));
 }
-export function addContact(project: string, phone: string, name: string, initial?: Partial<Pick<Contact, 'tags' | 'optedIn'>>) {
-  return put<Contact>(project, 'contact', { id: uid(), phone, name, unread: 0, tags: [], optedIn: false, ...initial });
+export function recordConsent(project: string, contact: Contact, source: ConsentEvent['source']) {
+  const time = now();
+  put<ConsentEvent>(project, 'consent', {
+    id: uid(), contactId: contact.id, name: contact.name, optedIn: contact.optedIn, source, time,
+  }, time);
+}
+export function consentKeywords(project: string): ConsentKeywords {
+  return get<ConsentKeywords>(project, 'settings', 'consent') || { optIn: [], optOut: ['stop', 'unsubscribe', 'opt out'] };
+}
+export function addContact(project: string, phone: string, name: string,
+  initial?: Partial<Pick<Contact, 'tags' | 'optedIn'>>, source: ConsentEvent['source'] = 'owner') {
+  const contact = put<Contact>(project, 'contact', { id: uid(), phone, name, unread: 0, tags: [], optedIn: false, ...initial });
+  if (contact.optedIn) recordConsent(project, contact, source);
+  return contact;
 }
 
 export type InboundContact = Pick<Contact, 'phone' | 'whatsappUserId' | 'whatsappUsername' | 'name'>;
@@ -224,7 +238,10 @@ export function saveInboundContact(project: string, sender: InboundContact) {
     contact.unread += byUser.unread;
     contact.tags = [...new Set([...contact.tags, ...byUser.tags])];
     contact.optedIn = phoneContact.optedIn && byUser.optedIn;
+    if (contact.optedIn !== phoneContact.optedIn) recordConsent(project, contact, 'merge');
     contact.botPaused = phoneContact.botPaused || byUser.botPaused;
+    contact.archived = Boolean(phoneContact.archived && byUser.archived);
+    contact.notes = [phoneContact.notes, byUser.notes].filter(Boolean).filter((note, index, notes) => notes.indexOf(note) === index).join('\n').slice(0, 3000);
     contact.lastInbound = (phoneContact.lastInbound || '') >= (byUser.lastInbound || '') ? phoneContact.lastInbound : byUser.lastInbound;
     contact.lastMessage = newer.lastMessage;
     contact.lastText = newer.lastText;

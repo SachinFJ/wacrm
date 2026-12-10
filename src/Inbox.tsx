@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowLeft, Bot, Check, CheckCheck, CircleAlert, Clock3, FileText, FlaskConical, MessageCircle, Paperclip, Send, UserRound } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowLeft, Bot, Check, CheckCheck, CircleAlert, Clock3, FileText, FlaskConical, MessageCircle, Paperclip, Send, UserRound, Zap } from 'lucide-react';
 import { contactAddress, templateParameters } from './model';
-import type { Contact, Message, ProjectData, Template } from './model';
-import { api, Avatar, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, PageTitle, Pill, SearchBox, Select, shortTime } from './ui';
+import type { Contact, Message, ProjectData, QuickReply, Template } from './model';
+import { api, Avatar, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, PageTitle, Pill, readAttachment, SearchBox, Select, shortTime } from './ui';
+import { TemplateComponents, uploadTemplateMedia } from './TemplateComponents';
 
 export function ParameterFields({ template, values, setValues, startAt = 0 }: { template?: Template; values: string[]; setValues: (values: string[]) => void; startAt?: number }) {
   if (!template) return null;
@@ -33,7 +34,7 @@ function MessageStatus({ message }: { message: Message }) {
 }
 export function Inbox({ data, activeContact, selectContact, refresh, notify }: Props) {
   const [query, setQuery] = useState('');
-  const [filter, setFilter] = useState<'all' | 'unread'>('all');
+  const [filter, setFilter] = useState<'all' | 'unread' | 'archived'>('all');
   const [mobileThread, setMobileThread] = useState(Boolean(activeContact));
   const [thread, setThread] = useState<Message[]>([]);
   const [older, setOlder] = useState<Message[]>([]);
@@ -41,9 +42,15 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
   const [olderMore, setOlderMore] = useState(true);
   const [text, setText] = useState('');
   const [error, setError] = useState('');
-  const [modal, setModal] = useState<'template' | 'simulate' | 'contact' | 'media' | null>(null);
+  const [modal, setModal] = useState<'template' | 'simulate' | 'contact' | 'media' | 'replies' | null>(null);
   const [requestedTemplate, setRequestedTemplate] = useState('');
   const [params, setParams] = useState<string[]>([]);
+  const [urlParams, setUrlParams] = useState<string[]>([]);
+  const [notes, setNotes] = useState('');
+  const [replies, setReplies] = useState<QuickReply[]>([]);
+  const [replyName, setReplyName] = useState('');
+  const [replyText, setReplyText] = useState('');
+  const [clock, setClock] = useState(Date.now);
   const [sample, setSample] = useState('');
   const [file, setFile] = useState<File>();
   const [caption, setCaption] = useState('');
@@ -51,18 +58,25 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
   const [marked, setMarked] = useState<string | undefined>();
   const bottom = useRef<HTMLDivElement>(null);
   const people = [...data.contacts].sort((one, two) => (two.lastMessage || '').localeCompare(one.lastMessage || '') || one.name.localeCompare(two.name));
-  const visible = people.filter(item => (filter !== 'unread' || item.unread > 0) &&
+  const inFolder = people.filter(item => Boolean(item.archived) === (filter === 'archived') && (filter !== 'unread' || item.unread > 0));
+  const visible = inFolder.filter(item =>
     [item.name, contactAddress(item), item.whatsappUsername, item.whatsappUserId, item.lastText].some(value => value?.toLowerCase().includes(query.toLowerCase())));
-  const contact = people.find(item => item.id === activeContact) || people[0];
+  const contact = people.find(item => item.id === activeContact) || inFolder[0];
   const root = base(data.project.id);
   const contactPath = contact && `${root}/contacts/${contact.id}`;
   const recent = thread.at(-1)?.id;
   const displayThread = [...new Map([...older, ...thread].map(message => [message.id, message])).values()];
   const isDemo = data.project.mode === 'demo';
-  const windowOpen = Boolean(contact?.lastInbound && Date.now() - Date.parse(contact.lastInbound) < 24 * 3600_000);
+  const windowEnds = contact?.lastInbound ? Date.parse(contact.lastInbound) + 24 * 3600_000 : 0;
+  const minutesLeft = Math.max(0, Math.ceil((windowEnds - clock) / 60_000));
+  const windowOpen = minutesLeft > 0;
   const templates = data.templates.filter(item => item.status === 'APPROVED' && item.category !== 'AUTHENTICATION' && item.supportsTextBody !== false);
   const activeTemplate = templates.find(item => item.id === requestedTemplate);
 
+  useEffect(() => {
+    const tick = setInterval(() => setClock(Date.now()), 15_000);
+    return () => clearInterval(tick);
+  }, []);
   useEffect(() => {
     setThread([]); setOlder([]); setHasMore(false); setOlderMore(true); setText(''); setError('');
     if (!contactPath) return;
@@ -100,18 +114,12 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
         setSample('');
         notify('Incoming message simulated.');
       } else if (kind === 'media') {
-        if (!file || file.size > 5 * 1024 * 1024) throw new Error('Choose an attachment up to 5 MB.');
-        const encoded = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(String(reader.result).split(',', 2)[1] || '');
-          reader.onerror = () => reject(new Error('Could not read the attachment.'));
-          reader.readAsDataURL(file);
-        });
-        await api(contactPath + '/media', 'POST', { name: file.name, mime: file.type, contents: encoded, caption });
+        if (!file) throw new Error('Choose an attachment.');
+        await api(contactPath + '/media', 'POST', { ...await readAttachment(file), caption });
         notify('Attachment queued.');
       } else {
         await api(contactPath + '/messages', 'POST', kind === 'template'
-          ? { templateId: requestedTemplate, params } : { text });
+          ? { templateId: requestedTemplate, params, urlParams, mediaId: await uploadTemplateMedia(root, file) } : { text });
         setText('');
       }
       const result = await api<{ messages: Message[]; hasMore: boolean }>(contactPath + '/messages');
@@ -127,12 +135,41 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
       setOlder(items => [...result.messages, ...items]); setOlderMore(result.hasMore);
     } catch (issue) { setError((issue as Error).message); }
   }
-  async function updateContact(patch: { botPaused?: boolean; optedIn?: boolean }) {
+  async function updateContact(patch: Pick<Partial<Contact>, 'botPaused' | 'optedIn' | 'archived' | 'notes'>) {
     try { await api(contactPath!, 'PATCH', patch); await refresh(); notify('Contact updated.'); }
     catch (issue) { setError((issue as Error).message); }
   }
   function openModal(next: typeof modal) {
-    setError(''); setRequestedTemplate(''); setParams([]); setFile(undefined); setCaption(''); setModal(next);
+    setError(''); setRequestedTemplate(''); setParams([]); setUrlParams([]); setFile(undefined); setCaption(''); setNotes(contact?.notes || ''); setModal(next);
+    if (next === 'replies') {
+      setReplyName(''); setReplyText('');
+      void api<QuickReply[]>(root + '/quick-replies').then(setReplies).catch(issue => setError(issue.message));
+    }
+  }
+  async function saveReply(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true); setError('');
+    try {
+      const item = await api<QuickReply>(root + '/quick-replies', 'POST', { name: replyName, text: replyText });
+      setReplies(items => [item, ...items]); setReplyName(''); setReplyText('');
+    } catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
+  }
+  async function removeReply(id: string) {
+    try {
+      await api(root + '/quick-replies/' + id, 'DELETE');
+      setReplies(items => items.filter(item => item.id !== id));
+    } catch (issue) { setError((issue as Error).message); }
+  }
+  async function setArchived(archived: boolean) {
+    if (!contactPath) return;
+    try {
+      await api(contactPath, 'PATCH', { archived });
+      await refresh(); selectContact(undefined); setMobileThread(false);
+      notify(archived ? 'Conversation archived.' : 'Conversation restored.');
+    } catch (issue) { setError((issue as Error).message); }
+  }
+  function selectFolder(folder: typeof filter) {
+    setFilter(folder); selectContact(undefined); setMobileThread(false);
   }
 
   return <>
@@ -140,8 +177,9 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
     <section className={`inbox card ${mobileThread ? 'mobile-thread' : ''}`}>
       <div className="thread-list">
         <div className="thread-list-head"><SearchBox value={query} onChange={setQuery} placeholder="Search conversations" />
-          <div className="segmented"><button onClick={() => setFilter('all')} className={filter === 'all' ? 'selected' : ''}>All chats</button>
-            <button onClick={() => setFilter('unread')} className={filter === 'unread' ? 'selected' : ''}>Unread</button></div></div>
+          <div className="segmented"><button onClick={() => selectFolder('all')} className={filter === 'all' ? 'selected' : ''}>All chats</button>
+            <button onClick={() => selectFolder('unread')} className={filter === 'unread' ? 'selected' : ''}>Unread</button>
+            <button onClick={() => selectFolder('archived')} className={filter === 'archived' ? 'selected' : ''}>Archived</button></div></div>
         <div className="thread-items">
           {visible.map((item, index) => <button className={`thread-row ${item.id === contact?.id ? 'active' : ''}`} key={item.id} onClick={() => choose(item)}>
             <Avatar name={item.name} index={index} /><span className="ellipsis"><strong>{item.name}</strong><small>{item.lastText || contactAddress(item)}</small></span>
@@ -157,6 +195,9 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
             <Avatar name={contact.name} /><div className="ellipsis"><strong>{contact.name}</strong><small>{contactAddress(contact)}</small></div>
             <div className="thread-actions">
               {isDemo && <IconButton label="Simulate incoming message" onClick={() => openModal('simulate')}><FlaskConical size={18} /></IconButton>}
+              <IconButton label={contact.archived ? 'Restore conversation' : 'Archive conversation'} onClick={() => void setArchived(!contact.archived)}>
+                {contact.archived ? <ArchiveRestore size={18} /> : <Archive size={18} />}
+              </IconButton>
               <IconButton label="Contact details" onClick={() => openModal('contact')}><UserRound size={18} /></IconButton>
             </div>
           </div>
@@ -183,10 +224,14 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
           <div className="composer">
             {!modal && <ErrorText error={error} />}
             {!isDemo && !windowOpen && <div className="composer-hint"><Clock3 size={15} /> The reply window is closed. Choose a template to message this contact.</div>}
+            {!isDemo && windowOpen && <div className="composer-hint"><Clock3 size={15} />
+              Reply window closes in {minutesLeft >= 60 ? `${Math.floor(minutesLeft / 60)}h ` : ''}{minutesLeft % 60}m
+            </div>}
             {contact.botPaused && <div className="composer-hint"><Bot size={15} /> Bot paused for this conversation.</div>}
             <form className="composer-input" onSubmit={send}>
               <IconButton label="Send a template" onClick={() => openModal('template')}><FileText size={20} /></IconButton>
               <IconButton label="Attach a file" disabled={!isDemo && !windowOpen} onClick={() => openModal('media')}><Paperclip size={19} /></IconButton>
+              <IconButton label="Saved replies" disabled={!isDemo && !windowOpen} onClick={() => openModal('replies')}><Zap size={17} /></IconButton>
               <input placeholder="Type a message…" aria-label="Message" maxLength={4096} value={text} onChange={event => setText(event.target.value)} disabled={!isDemo && !windowOpen} />
               <Button tone="primary" type="submit" disabled={busy || !text.trim() || (!isDemo && !windowOpen)}><Send size={16} /> <span>Send</span></Button>
             </form>
@@ -196,10 +241,13 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
     </section>
     {modal === 'template' && <Modal title="Send a template" onClose={() => setModal(null)}>
       <form className="modal-form" onSubmit={event => void send(event, 'template')}>
-        <Field label="Approved template"><Select required value={requestedTemplate} onChange={event => { setRequestedTemplate(event.target.value); setParams([]); }}>
+        <Field label="Approved template"><Select required value={requestedTemplate} onChange={event => {
+          setRequestedTemplate(event.target.value); setParams([]); setUrlParams([]); setFile(undefined);
+        }}>
           <option value="">Choose a template</option>{templates.map(item => <option key={item.id} value={item.id}>{item.name} · {item.language}</option>)}
         </Select></Field>
         <ParameterFields template={activeTemplate} values={params} setValues={setParams} />
+        <TemplateComponents key={requestedTemplate} template={activeTemplate} onFile={setFile} urls={urlParams} onUrls={setUrlParams} />
         <ErrorText error={error} /><FormActions label="Send template" loading={busy} onCancel={() => setModal(null)} />
       </form>
     </Modal>}
@@ -225,7 +273,23 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
         <div className="tag-list">{contact.tags.map(tag => <Pill key={tag} text={tag} tone="violet" />)}</div>
         <label className="check-field"><input type="checkbox" checked={contact.optedIn} onChange={event => void updateContact({ optedIn: event.target.checked })} /> Opted in to WhatsApp campaigns</label>
         <label className="check-field"><input type="checkbox" checked={Boolean(contact.botPaused)} onChange={event => void updateContact({ botPaused: event.target.checked })} /> Pause the bot for this contact</label>
+        <Field label="Private contact notes"><textarea rows={4} value={notes} maxLength={3000} onChange={event => setNotes(event.target.value)} /></Field>
+        <div className="form-actions"><Button disabled={notes === (contact.notes || '')} onClick={() => void updateContact({ notes: notes.trim() })}>Save notes</Button></div>
         <ErrorText error={error} />
+      </div>
+    </Modal>}
+    {modal === 'replies' && <Modal title="Saved replies" onClose={() => setModal(null)}>
+      <div className="modal-form">
+        {replies.map(item => <div className="saved-reply" key={item.id}>
+          <div><strong>{item.name}</strong><p>{item.text}</p></div>
+          <div className="form-actions"><Button onClick={() => { setText(item.text); setModal(null); }}>Use reply</Button>
+            <Button tone="ghost" aria-label={`Remove saved reply ${item.name}`} onClick={() => void removeReply(item.id)}>Remove</Button></div>
+        </div>)}
+        <form className="settings-form" onSubmit={saveReply}>
+          <Field label="Reply name"><input value={replyName} onChange={event => setReplyName(event.target.value)} required maxLength={60} /></Field>
+          <Field label="Reply text"><textarea value={replyText} onChange={event => setReplyText(event.target.value)} required maxLength={4096} rows={3} /></Field>
+          <ErrorText error={error} /><FormActions label="Save reply" loading={busy} />
+        </form>
       </div>
     </Modal>}
   </>;

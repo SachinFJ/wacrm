@@ -13,6 +13,15 @@ export async function api<T>(path: string, method = 'GET', body?: unknown, heade
   return data as T;
 }
 export const base = (id: string) => '/projects/' + id;
+export function readAttachment(file: File): Promise<{ name: string; mime: string; contents: string }> {
+  if (!file.size || file.size > 5 * 1024 * 1024) return Promise.reject(new Error('Choose an attachment up to 5 MB.'));
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve({ name: file.name, mime: file.type, contents: String(reader.result).split(',', 2)[1] || '' });
+    reader.onerror = () => reject(new Error('Could not read the attachment.'));
+    reader.readAsDataURL(file);
+  });
+}
 export const fullTime = (date: string) => new Date(date).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 export function shortTime(date?: string) {
   if (!date) return '—';

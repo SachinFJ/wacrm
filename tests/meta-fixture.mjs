@@ -1,4 +1,35 @@
 import assert from 'node:assert/strict';
+import https from 'node:https';
+import { Resolver } from 'node:dns/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { EventEmitter } from 'node:events';
+import { appendFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const resolve4 = Resolver.prototype.resolve4;
+Resolver.prototype.resolve4 = function (host, ...args) {
+  if (host === 'callback.test.example') return Promise.resolve(['8.8.8.8']);
+  if (host === 'private.test.example') return Promise.resolve(['192.168.1.8']);
+  return resolve4.call(this, host, ...args);
+};
+const httpsRequest = https.request;
+https.request = (url, options, receive) => {
+  if (url.hostname !== 'callback.test.example') return httpsRequest(url, options, receive);
+  assert.equal(options.method, 'POST');
+  assert.equal(options.agent, false);
+  options.lookup(url.hostname, { family: 4 }, (error, address, family) => {
+    assert.equal(error, null);
+    assert.equal(address, '8.8.8.8');
+    assert.equal(family, 4);
+  });
+  const request = new EventEmitter();
+  request.end = body => {
+    appendFileSync(join(process.env.CRM_DATA_DIR, 'callback-test.ndjson'), JSON.stringify({ body, headers: options.headers }) + '\n');
+    receive({ statusCode: 204, destroy() {} });
+  };
+  return request;
+};
+syncBuiltinESMExports();
 
 const originalFetch = globalThis.fetch;
 let templateSyncs = 0;
@@ -15,6 +46,20 @@ globalThis.fetch = async (input, init) => {
     return Response.json({ success: true });
   }
   if (action === 'message_templates') {
+    if (id === '321321321321') {
+      if (init.method === 'POST') {
+        const { name, category, components } = JSON.parse(init.body);
+        assert.equal(name, 'submit_review');
+        assert.equal(category, 'UTILITY');
+        assert.deepEqual(components, [{ type: 'BODY', text: 'Order {{1}} is ready.', example: { body_text: [['R-47']] } }]);
+        return Response.json({ id: '555005', status: 'PENDING', category });
+      }
+      return Response.json({ data: [{
+        id: '555004', name: 'rich_update', category: 'UTILITY', status: 'APPROVED', language: 'en',
+        components: [{ type: 'HEADER', format: 'DOCUMENT' }, { type: 'BODY', text: 'Invoice {{1}} is ready.' },
+          { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Help' }, { type: 'URL', text: 'View order', url: 'https://shop.example/orders/{{1}}' }] }],
+      }] });
+    }
     if (address.searchParams.get('after') === 'next-template-page') {
       return Response.json({ data: [{
         id: '555003', name: 'welcome_offer', status: templateSyncs === 1 ? 'PENDING' : 'APPROVED',
@@ -36,6 +81,13 @@ globalThis.fetch = async (input, init) => {
     ];
     const paging = templateSyncs === 3 ? { next } : { next, cursors: { after: 'next-template-page' } };
     return Response.json({ data, paging });
+  }
+  if (action === 'media') {
+    assert.equal(init.method, 'POST');
+    assert.equal(init.body.get('type'), 'application/pdf');
+    assert.equal(init.body.get('messaging_product'), 'whatsapp');
+    assert.match(await init.body.get('file').text(), /^%PDF-/);
+    return Response.json({ id: '987654321' });
   }
   if (action === 'messages') {
     assert.equal(init.method, 'POST');
@@ -67,6 +119,12 @@ globalThis.fetch = async (input, init) => {
       assert.equal(message.type, 'template');
       assert.deepEqual(message.template.language, { code: 'en_US' });
       assert.deepEqual(message.template.components, []);
+    } else if (message.template.name === 'rich_update') {
+      assert.deepEqual(message.template.components, [
+        { type: 'header', parameters: [{ type: 'document', document: { id: '987654321', filename: 'invoice.pdf' } }] },
+        { type: 'body', parameters: [{ type: 'text', text: 'R-47' }] },
+        { type: 'button', sub_type: 'url', index: '1', parameters: [{ type: 'text', text: 'R-47' }] },
+      ]);
     } else {
       assert.equal(message.template.name, 'order_ready');
       const parameters = message.template.components[0].parameters;

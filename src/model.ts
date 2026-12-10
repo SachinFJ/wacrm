@@ -20,6 +20,28 @@ export interface Contact {
   lastMessage?: string;
   lastText?: string;
   botPaused?: boolean;
+  archived?: boolean;
+  notes?: string;
+}
+
+export interface ConsentEvent {
+  id: string;
+  contactId: string;
+  name: string;
+  optedIn: boolean;
+  source: 'owner' | 'import' | 'keyword' | 'merge';
+  time: string;
+}
+
+export interface QuickReply {
+  id: string;
+  name: string;
+  text: string;
+}
+
+export interface ConsentKeywords {
+  optIn: string[];
+  optOut: string[];
 }
 
 export const contactAddress = (contact: Contact) => contact.phone ? '+' + contact.phone
@@ -27,6 +49,12 @@ export const contactAddress = (contact: Contact) => contact.phone ? '+' + contac
 
 export type Category = 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
 export type Status = 'queued' | 'sending' | 'accepted' | 'sent' | 'delivered' | 'read' | 'failed' | 'uncertain' | 'received' | 'cancelled';
+export type TemplateMedia = 'image' | 'video' | 'document';
+
+export interface TemplateValues {
+  mediaId?: string;
+  urlParams?: string[];
+}
 
 export interface Template {
   id: string;
@@ -37,6 +65,8 @@ export interface Template {
   status: string;
   componentFormat?: string;
   supportsTextBody?: boolean;
+  mediaHeader?: TemplateMedia;
+  urlButtons?: { index: number; text: string; url: string }[];
 }
 
 export function templateParameters(template: Template) {
@@ -52,6 +82,9 @@ export interface Message {
   source: 'inbox' | 'campaign' | 'otp' | 'bot' | 'api';
   time: string;
   sentAt?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  failedAt?: string;
   providerId?: string;
   campaignId?: string;
   error?: string;
@@ -76,6 +109,49 @@ export interface Campaign {
 export interface CampaignSummary extends Campaign {
   counts: Record<string, number>;
   status: 'Scheduled' | 'Sending' | 'Completed' | 'Needs attention' | 'Cancelled';
+}
+
+export interface CampaignAudienceInput {
+  tag?: string;
+  tags?: string[];
+  phones?: string[];
+}
+
+export type AudienceReason = 'eligible' | 'duplicate' | 'opted_out' | 'unknown' | 'invalid' | 'unreachable';
+
+export interface CampaignAudience {
+  rows: { name?: string; address: string; reason: AudienceReason }[];
+  total: number;
+  counts: Partial<Record<AudienceReason, number>>;
+  revision: string;
+}
+
+export interface QueueHealth {
+  mode: 'continuous' | 'cron';
+  pending: number;
+  due: number;
+  oldestDueAt?: string;
+  lastRunAt?: string;
+  lastRunProcessed?: number;
+  lastWebhookAt?: string;
+}
+
+export interface OtpProfile {
+  templateId: string;
+  params: string[];
+}
+
+export interface OtpHistory {
+  id: string;
+  messageId: string;
+  templateId: string;
+  phone: string;
+  created: string;
+  expiresAt: string;
+  status: 'pending' | 'verified' | 'expired' | 'locked' | 'replaced';
+  verifiedAt?: string;
+  delivery?: Status;
+  error?: string;
 }
 
 export type StepType = 'reply' | 'template' | 'wait' | 'tag' | 'handoff' | 'condition';
@@ -118,6 +194,7 @@ export interface ProjectData {
   campaigns: CampaignSummary[];
   flows: Flow[];
   logs: Log[];
+  queue: QueueHealth;
   series: AnalystDay[];
   stats: { sent: number; received: number; read: number; failed: number; delivered: number; contacts: number; activeBots: number };
 }
@@ -130,4 +207,5 @@ export interface Settings {
   hasToken: boolean;
   hasSecret: boolean;
   hasApiKey: boolean;
+  callbackUrl?: string;
 }
