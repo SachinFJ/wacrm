@@ -11,10 +11,9 @@ import {
   phoneNumber, projectById, projects, put, saveCredentials, saveProject, sha256, token, transaction, uid,
 } from './store';
 import {
-  campaignSummaries, contactText, deliveryEvent, enqueueMessage, graph, graphUrl, ProviderError, receiveMessage,
-  startWorker, templatePayload, templatePreview, withinWindow,
+  campaignSummaries, contactText, deliveryEvent, dispatchNow, enqueueMessage, graph, graphUrl, ProviderError, queueMode,
+  receiveMessage, runQueue, startWorker, templatePayload, templatePreview, withinWindow,
 } from './messaging';
-import { seedPreview } from './seed';
 
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -232,7 +231,7 @@ owner.get('/projects/:projectId/contacts/:contactId/messages', (request, respons
 const messageInput = z.object({
   text: required(4096).optional(), templateId: templateKey.optional(), params: stringValues.default([]),
 }).refine(value => Boolean(value.text) !== Boolean(value.templateId), 'Enter a message or select a template.');
-owner.post('/projects/:projectId/contacts/:contactId/messages', (request, response) => {
+owner.post('/projects/:projectId/contacts/:contactId/messages', async (request, response) => {
   const project = loadProject(request);
   const contact = loadContact(project.id, String(request.params.contactId));
   const input = messageInput.parse(request.body);
@@ -243,13 +242,15 @@ owner.post('/projects/:projectId/contacts/:contactId/messages', (request, respon
   }
   if (template?.category === 'MARKETING' && !contact.optedIn) return fail(409, 'This contact has not opted in to marketing.');
   const payload = template ? validateTemplate(template, input.params) : { type: 'text', text: { body: input.text } };
-  response.status(202).json(transaction(() => {
+  const queued = transaction(() => {
     const message = enqueueMessage(project.id, contact, {
       source: 'inbox', text: template ? templatePreview(template, input.params) : input.text!, payload, category: template?.category,
     });
     log(project.id, 'Inbox reply queued', `${message.id} · ${contact.name}`);
     return message;
-  }));
+  });
+  await dispatchNow(project.id, queued.id);
+  response.status(202).json(get<Message>(project.id, 'message', queued.id) || queued);
 });
 const supportedMedia: Record<string, { type: string; extension: string[] }> = {
   'image/jpeg': { type: 'image', extension: ['jpg', 'jpeg'] },
@@ -301,7 +302,7 @@ owner.post('/projects/:projectId/contacts/:contactId/media', async (request, res
     ...(['image', 'video', 'document'].includes(definition.type) && input.caption ? { caption: input.caption } : {}),
     ...(definition.type === 'document' ? { filename: input.name } : {}),
   };
-  response.status(202).json(transaction(() => {
+  const queued = transaction(() => {
     if (project.mode === 'demo') put(project.id, 'media', { id: mediaId, mime: input.mime, contents: input.contents });
     const message = enqueueMessage(project.id, loadContact(project.id, contactId), {
       source: 'inbox', text: input.caption || input.name, payload: { type: definition.type, [definition.type]: body },
@@ -309,7 +310,9 @@ owner.post('/projects/:projectId/contacts/:contactId/media', async (request, res
     });
     log(project.id, 'Attachment queued', message.id);
     return message;
-  }));
+  });
+  await dispatchNow(project.id, queued.id);
+  response.status(202).json(get<Message>(project.id, 'message', queued.id) || queued);
 });
 
 owner.get('/projects/:projectId/media/:messageId', async (request, response) => {
@@ -356,7 +359,7 @@ interface RemoteTemplate { id: string; name: string; language: string; category:
   components: { type: string; format?: string; text?: string; buttons?: { type: string; url?: string }[] }[] }
 owner.post('/projects/:projectId/templates/sync', async (request, response) => {
   const project = loadProject(request);
-  if (project.mode === 'demo') return fail(409, 'Demo templates are already available.');
+  if (project.mode === 'demo') return fail(409, 'Create test templates in this workspace. Meta sync requires a connected account.');
   checkConnection(project);
   const config = credentials(project.id);
   const next = graphUrl(config, config.wabaId + '/message_templates');
@@ -405,11 +408,23 @@ const campaignInput = z.object({ name: required(120), templateId: templateKey, t
 owner.post('/projects/:projectId/campaigns', (request, response) => {
   const project = loadProject(request);
   const input = campaignInput.parse(request.body);
+  const requestKey = z.uuid().optional().parse(request.get('Idempotency-Key'));
+  const fingerprint = requestKey ? sha256(JSON.stringify(input)) : undefined;
+  if (requestKey) {
+    const prior = get<{ campaignId: string; fingerprint: string }>(project.id, 'campaign-request', requestKey);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) return fail(409, 'This request key already belongs to a different campaign.');
+      return response.status(202).json(get<Campaign>(project.id, 'campaign', prior.campaignId));
+    }
+  }
   checkConnection(project);
   const template = loadTemplate(project.id, input.templateId);
   validateTemplate(template, input.params);
   const audience = all<Contact>(project.id, 'contact').filter(contact => contact.optedIn && (!input.tag || contact.tags.includes(input.tag)));
   if (!audience.length) return fail(400, 'There are no opted-in contacts in this audience.');
+  if (input.params.some(value => value.includes('{{phone}}')) && audience.some(contact => !contact.phone)) {
+    return fail(400, 'Some recipients have no saved phone number. Remove {{phone}} from the parameters or choose a different audience.');
+  }
   const due = input.scheduledAt ? Date.parse(input.scheduledAt) : Date.now();
   if (input.scheduledAt && due < Date.now() - 10_000) return fail(400, 'Choose a send time in the future.');
   const campaign = transaction(() => {
@@ -424,6 +439,7 @@ owner.post('/projects/:projectId/campaigns', (request, response) => {
         source: 'campaign', due, campaignId: result.id,
       });
     }
+    if (requestKey) put(project.id, 'campaign-request', { id: requestKey, campaignId: result.id, fingerprint });
     log(project.id, 'Campaign queued', `${result.name} · ${audience.length} contacts`, 'success');
     return result;
   });
@@ -433,6 +449,29 @@ owner.get('/projects/:projectId/campaigns/:campaignId/messages', (request, respo
   const { id } = loadProject(request);
   const campaign = get<Campaign>(id, 'campaign', String(request.params.campaignId)) || fail(404, 'Campaign not found.');
   response.json(many<Message>(db.prepare("SELECT data FROM records WHERE project=? AND kind='message' AND json_extract(data,'$.campaignId')=? ORDER BY created,rowid").all(id, campaign.id)));
+});
+owner.post('/projects/:projectId/campaigns/:campaignId/cancel', (request, response) => {
+  const { id } = loadProject(request);
+  const campaign = get<Campaign>(id, 'campaign', String(request.params.campaignId)) || fail(404, 'Campaign not found.');
+  if (campaign.cancelledAt) return response.json(campaign);
+  const updated = transaction(() => {
+    const queued = db.prepare(`
+      SELECT id FROM records WHERE project=? AND kind='message' AND json_extract(data,'$.campaignId')=? AND json_extract(data,'$.status')='queued'
+    `).all(id, campaign.id) as { id: string }[];
+    if (!queued.length) return fail(409, 'This campaign has no queued messages to cancel.');
+    const remove = db.prepare("DELETE FROM jobs WHERE project=? AND kind='send' AND message_id=? AND state='pending'");
+    const cancel = db.prepare(`
+      UPDATE records SET data=json_set(data,'$.status','cancelled','$.error','Campaign cancelled by owner.')
+      WHERE project=? AND kind='message' AND id=?
+    `);
+    for (const message of queued) {
+      remove.run(id, message.id);
+      cancel.run(id, message.id);
+    }
+    log(id, 'Campaign cancelled', `${campaign.name} · ${queued.length} queued messages stopped`, 'warning');
+    return put(id, 'campaign', { ...campaign, cancelledAt: now() });
+  });
+  response.json(updated);
 });
 
 const stepSchema = z.object({ id: identifier, type: z.enum(['reply', 'template', 'wait', 'tag', 'handoff', 'condition']),
@@ -576,20 +615,20 @@ owner.post('/projects/:projectId/simulate', (request, response) => {
   if (project.mode !== 'demo') return fail(404, 'Message simulation is available only in demo.');
   const { contactId, text } = z.object({ contactId: identifier, text: required(4096) }).parse(request.body);
   const contact = loadContact(project.id, contactId);
-  const message = transaction(() => receiveMessage(project.id, contact.phone, contact.name, 'demo-' + uid(), text, now(), contact));
+  const message = transaction(() => receiveMessage(project.id, contact, 'demo-' + uid(), text, now()));
   response.json(message);
 });
 
 const otpDigest = (project: string, id: string, code: string) =>
   createHmac('sha256', key).update(`otp:${project}:${id}:${code}`).digest('hex');
-const sendOtp = (request: Request, response: Response) => {
+const sendOtp = async (request: Request, response: Response) => {
   const project = loadProject(request);
-  const input = z.object({ phone: validPhone, templateId: templateKey }).parse(request.body);
+  const input = z.object({ phone: validPhone, templateId: templateKey, params: stringValues.default([]) }).parse(request.body);
   checkConnection(project);
   const template = loadTemplate(project.id, input.templateId);
   if (template.category !== 'AUTHENTICATION') return fail(400, 'Choose an authentication template.');
   const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
-  const payload = validateTemplate(template, [code], true);
+  const payload = validateTemplate(template, [code, ...input.params], true);
   const requestId = uid();
   const created = Date.now();
   const expires = created + 5 * 60_000;
@@ -607,6 +646,7 @@ const sendOtp = (request: Request, response: Response) => {
     log(project.id, 'OTP requested', `${requestId} · ${queued.id}`, 'info');
     return queued;
   });
+  await dispatchNow(project.id, message.id);
   response.status(202).json({ requestId, messageId: message.id, expiresAt: new Date(expires).toISOString(), ...(project.mode === 'demo' ? { demoCode: code } : {}) });
 };
 const verifyOtp = (request: Request, response: Response) => {
@@ -628,13 +668,15 @@ owner.post('/projects/:projectId/otp', sendOtp);
 owner.post('/projects/:projectId/otp/verify', verifyOtp);
 api.post('/integrations/:projectId/otp', requireProjectKey, sendOtp);
 api.post('/integrations/:projectId/otp/verify', requireProjectKey, verifyOtp);
-api.get('/integrations/:projectId/messages/:messageId', requireProjectKey, (request, response) => {
+const outboundStatus = (request: Request, response: Response) => {
   const project = loadProject(request);
   const message = get<Message>(project.id, 'message', String(request.params.messageId));
   if (!message || message.direction !== 'outbound') return fail(404, 'Message not found.');
   response.json({ id: message.id, status: message.status, error: message.error, time: message.time });
-});
-api.post('/integrations/:projectId/messages', requireProjectKey, (request, response) => {
+};
+owner.get('/projects/:projectId/messages/:messageId', outboundStatus);
+api.get('/integrations/:projectId/messages/:messageId', requireProjectKey, outboundStatus);
+api.post('/integrations/:projectId/messages', requireProjectKey, async (request, response) => {
   const project = loadProject(request);
   checkConnection(project);
   const input = z.object({ phone: validPhone, templateId: templateKey, params: stringValues.default([]),
@@ -652,7 +694,8 @@ api.post('/integrations/:projectId/messages', requireProjectKey, (request, respo
     log(project.id, 'Utility message queued', sent.id, 'info');
     return sent;
   });
-  response.status(202).json({ id: message.id, status: message.status });
+  await dispatchNow(project.id, message.id);
+  response.status(202).json({ id: message.id, status: get<Message>(project.id, 'message', message.id)?.status || message.status });
 });
 
 const webhookPaths = ['/webhooks/whatsapp', '/webhooks/whatsapp/:projectId'];
@@ -672,8 +715,8 @@ api.get(webhookPaths, (request, response) => {
 });
 interface WebhookValue {
   metadata?: { phone_number_id?: string };
-  contacts?: { wa_id: string; profile?: { name?: string } }[];
-  messages?: { id: string; from: string; timestamp: string; type: string; text?: { body?: string };
+  contacts?: { wa_id?: string; user_id?: string; profile?: { name?: string; username?: string } }[];
+  messages?: { id: string; from?: string; from_user_id?: string; timestamp: string; type: string; text?: { body?: string };
     button?: { text?: string }; interactive?: { button_reply?: { title?: string }; list_reply?: { title?: string } };
     image?: { id: string; caption?: string }; video?: { id: string; caption?: string };
     audio?: { id: string }; document?: { id: string; caption?: string }; sticker?: { id: string } }[];
@@ -696,15 +739,20 @@ api.post(webhookPaths, (request, response) => {
         const project = byPhone.get(value.metadata.phone_number_id);
         if (!project) continue;
         for (const item of value.messages || []) {
-          if (!item.id || !/^[1-9]\d{7,14}$/.test(item.from) || !/^\d{1,10}$/.test(item.timestamp)) continue;
-          const contact = contactByPhone(project.id, item.from);
-          const profile = value.contacts?.find(candidate => candidate.wa_id === item.from)?.profile?.name;
+          const phone = typeof item.from === 'string' && /^[1-9]\d{7,14}$/.test(item.from) ? item.from : undefined;
+          const profile = value.contacts?.find(candidate =>
+            (phone && candidate.wa_id === phone) || (item.from_user_id && candidate.user_id === item.from_user_id));
+          const possibleUserId = item.from_user_id || profile?.user_id;
+          const whatsappUserId = typeof possibleUserId === 'string' && /^[A-Z]{2}\.[A-Za-z0-9]{1,128}$/.test(possibleUserId) ? possibleUserId : undefined;
+          if (!item.id || (!phone && !whatsappUserId) || !/^\d{1,10}$/.test(item.timestamp)) continue;
+          const whatsappUsername = profile?.profile?.username;
+          const name = profile?.profile?.name?.trim() || whatsappUsername || (phone ? '+' + phone : whatsappUserId!);
           const type = item.type;
           const attachment = item.image || item.video || item.audio || item.document || item.sticker;
           const text = item.text?.body || item.button?.text || item.interactive?.button_reply?.title ||
             item.interactive?.list_reply?.title || (attachment && 'caption' in attachment && typeof attachment.caption === 'string' ? attachment.caption : '') || (attachment ? '' : `[${type}]`);
-          receiveMessage(project.id, item.from, profile || '+' + item.from, item.id, text,
-            new Date(Number(item.timestamp) * 1000).toISOString(), contact, attachment?.id ? { type, id: attachment.id } : undefined);
+          receiveMessage(project.id, { phone, whatsappUserId, whatsappUsername, name }, item.id, text,
+            new Date(Number(item.timestamp) * 1000).toISOString(), attachment?.id ? { type, id: attachment.id } : undefined);
         }
         for (const item of value.statuses || []) {
           const error = item.errors?.[0];
@@ -719,7 +767,7 @@ api.post(webhookPaths, (request, response) => {
 app.use('/api', api);
 app.use('/api', owner);
 app.use('/api', (_request, _response, _next) => fail(404, 'Endpoint not found.'));
-const clientDir = resolve('dist/client');
+const clientDir = resolve(import.meta.dirname, '../dist/client');
 app.use(express.static(clientDir));
 app.get('/{*path}', (_request, response) => response.sendFile(resolve(clientDir, 'index.html')));
 app.use((error: unknown, _request: Request, response: Response, next: NextFunction) => {
@@ -733,8 +781,14 @@ app.use((error: unknown, _request: Request, response: Response, next: NextFuncti
   return response.status(500).json({ error: 'RelayDesk could not complete this request.' });
 });
 
-seedPreview();
-startWorker();
-const port = Number(process.env.PORT || 3000);
-const host = process.env.CRM_HOST || '0.0.0.0';
-app.listen(port, host, () => console.log(`RelayDesk listening on port ${port} (${demo ? 'demo' : 'private'})`));
+if (process.argv.includes('--queue-once')) {
+  runQueue().then(count => console.log(`RelayDesk queue processed ${count} jobs.`)).catch(error => {
+    console.error('RelayDesk queue failed:', error instanceof Error ? error.message : error);
+    process.exitCode = 1;
+  });
+} else {
+  if (queueMode === 'continuous') startWorker();
+  const port = Number(process.env.PORT || 3000);
+  const host = process.env.CRM_HOST || '0.0.0.0';
+  app.listen(port, host, () => console.log(`RelayDesk listening on port ${port} (${demo ? 'demo' : 'private'}, ${queueMode} queue)`));
+}

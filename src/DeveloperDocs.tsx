@@ -64,7 +64,7 @@ function Endpoint({ id, title, method, path, status, children, request, response
       <div className="docs-detail"><h2 id={id} tabIndex={-1}>{title}</h2>{children}</div>
       <div className="docs-examples">
         <CodeBlock label={title + ' request'} value={request} copy={copy} />
-        <CodeBlock label={title + ' response · ' + status} value={JSON.stringify(response, null, 2)} copy={copy} />
+        <CodeBlock label={title + ' example response · ' + status} value={JSON.stringify(response, null, 2)} copy={copy} />
       </div>
     </div>
   </section>;
@@ -113,7 +113,11 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
   const auth = authentication.find(template => template.id === authId) || authentication[0];
   const utility = utilities.find(template => template.id === utilityId) || utilities[0];
   const parameters = utility ? templateParameters(utility) : [];
-  const otpBody = { phone, templateId: auth?.id || 'REPLACE_WITH_AUTH_TEMPLATE_ID' };
+  const otpParameters = auth ? templateParameters(auth).slice(1) : [];
+  const otpBody = {
+    phone, templateId: auth?.id || 'REPLACE_WITH_AUTH_TEMPLATE_ID',
+    ...(otpParameters.length ? { params: otpParameters.map((key, index) => 'example-' + (/^\d+$/.test(key) ? index + 2 : key)) } : {}),
+  };
   const utilityBody = {
     phone,
     templateId: utility?.id || 'REPLACE_WITH_UTILITY_TEMPLATE_ID',
@@ -176,6 +180,7 @@ export function DeveloperDocs({ data, notify, openSettings }: { data: ProjectDat
         {authentication.length ? <Field label="Authentication template"><Select value={auth?.id} onChange={event => setAuthId(event.target.value)}>
           {authentication.map(template => <option key={template.id} value={template.id}>{template.name} · {template.language}</option>)}
         </Select></Field> : <p>Sync an approved authentication template to insert its ID into the example.</p>}
+        {otpParameters.length > 0 && <p>RelayDesk fills the first parameter with the OTP. Supply the remaining template values in <code>params</code>.</p>}
         <p>Store <code>requestId</code> with your application’s login attempt. Codes expire after five minutes. Wait 60 seconds between requests and allow up to five codes per recipient per hour in this project. A new code replaces the previous one.</p>
         {project.mode === 'demo' && <p className="form-hint"><code>demoCode</code> appears in demo responses only.</p>}
       </Endpoint>

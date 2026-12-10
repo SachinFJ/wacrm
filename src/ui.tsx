@@ -1,6 +1,7 @@
 import { cloneElement, isValidElement, useEffect, useId, useRef, type ButtonHTMLAttributes, type ReactElement, type ReactNode } from 'react';
 import { Check, ChevronDown, CircleAlert, LoaderCircle, Plus, Search, X } from 'lucide-react';
 import type { Contact } from './model';
+import { contactAddress } from './model';
 
 export async function api<T>(path: string, method = 'GET', body?: unknown, headers?: Record<string, string>): Promise<T> {
   const response = await fetch('/api' + path, {
@@ -76,13 +77,13 @@ export function SearchBox({ value, onChange, placeholder }: { value: string; onC
     {value && <IconButton label="Clear search" onClick={() => onChange('')}><X size={15} /></IconButton>}</div>;
 }
 export function ContactLine({ contact, index }: { contact: Contact; index?: number }) {
-  return <div className="contact-line"><Avatar name={contact.name} index={index} /><div className="ellipsis"><strong>{contact.name}</strong><span>+{contact.phone}</span></div></div>;
+  return <div className="contact-line"><Avatar name={contact.name} index={index} /><div className="ellipsis"><strong>{contact.name}</strong><span>{contactAddress(contact)}</span></div></div>;
 }
 export function StatusPill({ status }: { status: string }) {
   const tone = /^(approved|completed|delivered|read|success|active|verified)$/i.test(status) ? 'green'
     : /^(failed|rejected|error|needs attention)$/i.test(status) ? 'rose'
     : /^(scheduled|queued|sending|pending|warning|uncertain)$/i.test(status) ? 'amber'
-    : /^(draft|paused)$/i.test(status) ? 'gray' : 'violet';
+    : /^(draft|paused|cancelled)$/i.test(status) ? 'gray' : 'violet';
   return <Pill text={status.replaceAll('_', ' ').toLowerCase().replace(/^./, letter => letter.toUpperCase())} tone={tone} dot />;
 }
 export function NewButton({ text, onClick }: { text: string; onClick: () => void }) {

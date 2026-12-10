@@ -1,7 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import Papa from 'papaparse';
 import { Activity, ArrowDownToLine, ArrowRight, CloudDownload, FileSpreadsheet, FileText, MessageSquare, Send, Upload, UsersRound } from 'lucide-react';
 import type { CampaignSummary, Contact, Log, Message, ProjectData, Template } from './model';
+import { contactAddress } from './model';
 import { ParameterFields } from './Inbox';
 import { api, base, Button, ContactLine, Empty, ErrorText, Field, FormActions, fullTime, Modal, NewButton, PageTitle, Pill, SearchBox, Select, StatusPill } from './ui';
 
@@ -25,9 +26,10 @@ export function Contacts({ data, refresh, notify, openChat }: PageProps & { open
   const root = base(data.project.id);
   const contacts = data.contacts.filter(contact =>
     (filter === 'all' || contact.optedIn === (filter === 'yes')) &&
-    [contact.name, contact.phone, '+' + contact.phone, ...contact.tags].some(value => value.toLowerCase().includes(query.toLowerCase())));
+    [contact.name, contactAddress(contact), contact.whatsappUsername, contact.whatsappUserId, ...contact.tags]
+      .some(value => value?.toLowerCase().includes(query.toLowerCase())));
   function open(next: typeof mode, contact?: Contact) {
-    setError(''); setUpload(undefined); setSelected(contact); setName(contact?.name || ''); setPhone(contact ? '+' + contact.phone : '');
+    setError(''); setUpload(undefined); setSelected(contact); setName(contact?.name || ''); setPhone(contact?.phone ? '+' + contact.phone : '');
     setTags(contact?.tags.join(', ') || ''); setOptedIn(Boolean(contact?.optedIn)); setMode(next);
   }
   async function save(event: FormEvent) {
@@ -82,7 +84,8 @@ export function Contacts({ data, refresh, notify, openChat }: PageProps & { open
           </Field>
         </> : <>
           <Field label="Full name"><input value={name} onChange={event => setName(event.target.value)} required maxLength={120} /></Field>
-          <Field label="WhatsApp number" hint="Include the country code."><input type="tel" placeholder="+91 98765 43210" value={phone} onChange={event => setPhone(event.target.value)} required disabled={mode === 'edit'} /></Field>
+          {mode === 'edit' && selected && !selected.phone ? <Field label="WhatsApp identity"><input readOnly value={contactAddress(selected)} /></Field>
+            : <Field label="WhatsApp number" hint="Include the country code."><input type="tel" placeholder="+91 98765 43210" value={phone} onChange={event => setPhone(event.target.value)} required disabled={mode === 'edit'} /></Field>}
           <Field label="Tags" hint="Separate tags with commas."><input placeholder="Orders, Returning" value={tags} onChange={event => setTags(event.target.value)} /></Field>
           <label className="check-field"><input type="checkbox" checked={optedIn} onChange={event => setOptedIn(event.target.checked)} /> Contact has opted in to WhatsApp campaigns</label>
         </>}
@@ -94,7 +97,9 @@ export function Contacts({ data, refresh, notify, openChat }: PageProps & { open
 
 export function Campaigns({ data, refresh, notify, startNew }: PageProps & { startNew?: boolean }) {
   const [open, setOpen] = useState(Boolean(startNew));
-  const [detail, setDetail] = useState<CampaignSummary>();
+  const [detailId, setDetailId] = useState<string>();
+  const [loadingResults, setLoadingResults] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const [results, setResults] = useState<Message[]>([]);
   const [query, setQuery] = useState('');
   const [name, setName] = useState('');
@@ -104,26 +109,59 @@ export function Campaigns({ data, refresh, notify, startNew }: PageProps & { sta
   const [params, setParams] = useState<string[]>([]);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const campaignRequest = useRef<{ body: string; key: string } | undefined>(undefined);
   const templates = data.templates.filter(item => item.category !== 'AUTHENTICATION' && item.status === 'APPROVED' && item.supportsTextBody !== false);
   const active = templates.find(item => item.id === template);
   const tags = [...new Set(data.contacts.flatMap(contact => contact.tags))].sort();
   const eligible = data.contacts.filter(contact => contact.optedIn && (!tag || contact.tags.includes(tag))).length;
   const campaigns = data.campaigns.filter(item => [item.name, item.audience, item.status].some(value => value.toLowerCase().includes(query.toLowerCase())));
+  const detail = data.campaigns.find(item => item.id === detailId);
   const root = base(data.project.id);
-  function start() { setOpen(true); setName(''); setTag(''); setWhen(''); setTemplate(''); setParams([]); setError(''); }
+  function start() {
+    campaignRequest.current = undefined;
+    setOpen(true); setName(''); setTag(''); setWhen(''); setTemplate(''); setParams([]); setError('');
+  }
   async function create(event: FormEvent) {
     event.preventDefault(); setBusy(true); setError('');
     try {
-      await api(root + '/campaigns', 'POST', {
+      const payload = {
         name, templateId: template, tag, params, ...(when ? { scheduledAt: new Date(when).toISOString() } : {}),
-      });
+      };
+      const body = JSON.stringify(payload);
+      if (campaignRequest.current?.body !== body) campaignRequest.current = { body, key: crypto.randomUUID() };
+      await api(root + '/campaigns', 'POST', payload, { 'Idempotency-Key': campaignRequest.current.key });
       await refresh(); setOpen(false); notify(when ? 'Campaign scheduled.' : 'Campaign queued.');
     } catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
   }
-  async function show(item: CampaignSummary) {
-    setError(''); setResults([]); setDetail(item); setBusy(true);
-    try { setResults(await api<Message[]>(root + '/campaigns/' + item.id + '/messages')); }
-    catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
+  function show(item: CampaignSummary) {
+    setError(''); setResults([]); setConfirmCancel(false); setLoadingResults(true); setDetailId(item.id);
+  }
+  useEffect(() => {
+    if (!detailId) return;
+    let current = true;
+    let pending = false;
+    async function load() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const messages = await api<Message[]>(root + '/campaigns/' + detailId + '/messages');
+        if (current) setResults(messages);
+      } catch (issue) { if (current) setError((issue as Error).message); }
+      finally { if (current) setLoadingResults(false); pending = false; }
+    }
+    void load();
+    const timer = setInterval(load, 3000);
+    return () => { current = false; clearInterval(timer); };
+  }, [detailId, root]);
+  async function cancelCampaign() {
+    if (!detail || busy) return;
+    setBusy(true); setError('');
+    try {
+      await api(root + '/campaigns/' + detail.id + '/cancel', 'POST');
+      await refresh();
+      setConfirmCancel(false);
+      notify('Queued campaign messages cancelled.');
+    } catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
   }
   return <>
     <PageTitle title="Campaigns" description="Schedule broadcasts and track each recipient’s delivery status."
@@ -151,12 +189,15 @@ export function Campaigns({ data, refresh, notify, startNew }: PageProps & { sta
         <ErrorText error={error} /><FormActions label={when ? 'Schedule campaign' : 'Queue campaign'} loading={busy} onCancel={() => setOpen(false)} />
       </form>
     </Modal>}
-    {detail && <Modal title={detail.name} onClose={() => setDetail(undefined)} wide>
+    {detail && <Modal title={detail.name} onClose={() => setDetailId(undefined)} wide>
       <div className="modal-form">
         <div className="report-summary"><StatusPill status={detail.status} /> <span>{detail.total} recipients</span><span>{fullTime(detail.scheduledAt)}</span>
-          <Button tone="ghost" onClick={() => void show(data.campaigns.find(item => item.id === detail.id) || detail)}>Refresh status</Button></div>
+          {Boolean(detail.counts.queued) && !confirmCancel && <Button tone="danger" onClick={() => setConfirmCancel(true)}>Cancel queued messages</Button>}</div>
+        {confirmCancel && <div className="feedback">This stops queued messages. Messages already handed to WhatsApp can still be delivered.
+          <div className="form-actions"><Button onClick={() => setConfirmCancel(false)} disabled={busy}>Keep campaign</Button>
+            <Button tone="danger" onClick={() => void cancelCampaign()} disabled={busy}>Confirm cancellation</Button></div></div>}
         <ErrorText error={error} />
-        {busy ? <p className="muted">Loading recipients…</p> : <div className="table-wrap"><table><thead><tr><th>Recipient</th><th>Status</th><th>Details</th></tr></thead>
+        {loadingResults ? <p className="muted">Loading recipients…</p> : <div className="table-wrap"><table><thead><tr><th>Recipient</th><th>Status</th><th>Details</th></tr></thead>
           <tbody>{results.map(message => <tr key={message.id}><td>{data.contacts.find(item => item.id === message.contactId)?.name || message.contactId}</td>
             <td><StatusPill status={message.status} /></td><td>{message.error || '—'}</td></tr>)}</tbody></table></div>}
       </div>

@@ -119,12 +119,12 @@ export function Dashboard({ data, navigate, days, setDays }: { data: ProjectData
   const contacts = data.contacts.filter(item => item.lastMessage).sort((one, two) => (two.lastMessage || '').localeCompare(one.lastMessage || '')).slice(0, 4);
   const unread = data.contacts.reduce((sum, contact) => sum + contact.unread, 0);
   const isDemo = project.mode === 'demo';
-  const attempted = stats.sent + stats.failed;
-  const rate = attempted ? Math.round(100 * stats.delivered / attempted) + '%' : '—';
+  const resolved = stats.delivered + stats.failed;
+  const rate = resolved ? Math.round(100 * stats.delivered / resolved) + '%' : '—';
   const metrics = [
     { label: 'Messages sent', value: number.format(stats.sent), detail: 'Outbound messages', icon: Send, color: 'violet' },
     { label: 'Messages received', value: number.format(stats.received), detail: unread ? `${unread} unread in inbox` : 'No unread messages', icon: ArrowDownLeft, color: 'green' },
-    { label: 'Delivery rate', value: rate, detail: `${number.format(stats.delivered)} delivered or read`, icon: CircleCheck, color: 'blue' },
+    { label: 'Delivery rate', value: rate, detail: `${number.format(stats.delivered)} delivered · ${number.format(stats.failed)} failed`, icon: CircleCheck, color: 'blue' },
     { label: 'Contacts', value: number.format(stats.contacts), detail: `${data.contacts.filter(contact => contact.optedIn).length} opted in to campaigns`, icon: LayoutGrid, color: 'amber' },
   ];
   return <>

@@ -1,10 +1,10 @@
 import { templateParameters } from '../src/model';
 import type { Campaign, CampaignSummary, Contact, Flow, Message, Project, Status, Step, Template } from '../src/model';
-import { all, credentials, db, decrypt, encrypt, get, log, many, now, projectById, put, transaction, uid, type Credentials } from './store';
+import { all, credentials, db, decrypt, encrypt, get, log, many, now, projectById, put, saveInboundContact, transaction, uid, type Credentials, type InboundContact } from './store';
 
 export type MetaPayload = Record<string, unknown>;
 export class ProviderError extends Error {
-  constructor(message: string, public status: number) {
+  constructor(message: string, public status: number, public code?: number, public subcode?: number) {
     super(message);
   }
 }
@@ -18,9 +18,10 @@ export async function graph<T>(config: Credentials, endpoint: string | URL, meth
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
-    const code = payload.error?.code;
+    const code = Number.isInteger(payload.error?.code) ? Number(payload.error.code) : undefined;
+    const subcode = Number.isInteger(payload.error?.error_subcode) ? Number(payload.error.error_subcode) : undefined;
     const detail = typeof payload.error?.message === 'string' ? payload.error.message : 'Request failed';
-    throw new ProviderError(`Meta ${code || response.status}: ${detail.slice(0, 240)}`, response.status);
+    throw new ProviderError(`Meta ${code || response.status}: ${detail.slice(0, 240)}`, response.status, code, subcode);
   }
   return payload as T;
 }
@@ -28,21 +29,24 @@ export async function graph<T>(config: Credentials, endpoint: string | URL, meth
 export const withinWindow = (contact: Contact) => Boolean(contact.lastInbound && Date.now() - Date.parse(contact.lastInbound) < 24 * 3600_000);
 
 export function contactText(text: string, contact: Contact) {
-  return text.replaceAll('{{name}}', contact.name).replaceAll('{{phone}}', '+' + contact.phone);
+  return text.replaceAll('{{name}}', () => contact.name).replaceAll('{{phone}}', () => contact.phone ? '+' + contact.phone : '');
 }
 export function templatePayload(template: Template, params: string[], forOtp = false): MetaPayload {
   if (template.status !== 'APPROVED') throw new Error('Choose an approved template.');
+  const names = templateParameters(template);
   if (template.category === 'AUTHENTICATION') {
-    if (!forOtp || params.length !== 1) throw new Error('Authentication templates can only be sent from OTP.');
+    if (!forOtp) throw new Error('Authentication templates can only be sent from OTP.');
+    if (names.length === 0 || params.length !== names.length || params.some(value => !value.trim())) {
+      throw new Error(`Fill in all ${Math.max(0, names.length - 1)} additional authentication template parameters.`);
+    }
   } else {
     if (template.supportsTextBody === false) throw new Error('This template requires media or structured parameters.');
-    if (templateParameters(template).length !== params.length) throw new Error('Fill in every template parameter.');
+    if (names.length !== params.length || params.some(value => !value.trim())) throw new Error('Fill in every template parameter.');
   }
-  const names = templateParameters(template);
   const components: MetaPayload[] = params.length ? [{
     type: 'body',
     parameters: params.map((text, index) => ({
-      type: 'text', text, ...(template.componentFormat === 'NAMED' && !forOtp ? { parameter_name: names[index] } : {}),
+      type: 'text', text, ...(template.componentFormat === 'NAMED' ? { parameter_name: names[index] } : {}),
     })),
   }] : [];
   if (forOtp) components.push({ type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: params[0] }] });
@@ -53,13 +57,13 @@ export function templatePreview(template: Template, params: string[]) {
   return template.body.replace(/{{\s*([\w]+)\s*}}/g, (value, name: string) => params[keys.indexOf(name)] ?? value);
 }
 
-interface SendData { messageId: string; phone: string; payload: MetaPayload; otpId?: string; phoneNumberId?: string }
+interface SendData { messageId: string; phone?: string; payload: MetaPayload; otpId?: string; phoneNumberId?: string }
 interface BotData { contactId: string; flowId: string; stepId: string; steps: Step[]; incoming: string; inboundTime: string }
 interface Job { id: string; project: string; kind: 'send' | 'bot'; data: string; due: number; state: string; attempts: number }
 
 function enqueue(project: string, kind: Job['kind'], data: SendData | BotData, due: number, priority = 20) {
-  db.prepare('INSERT INTO jobs(id,project,kind,data,due,priority) VALUES(?,?,?,?,?,?)')
-    .run(uid(), project, kind, encrypt(JSON.stringify(data)), due, priority);
+  db.prepare('INSERT INTO jobs(id,project,kind,data,due,priority,message_id) VALUES(?,?,?,?,?,?,?)')
+    .run(uid(), project, kind, encrypt(JSON.stringify(data)), due, priority, 'messageId' in data ? data.messageId : null);
 }
 
 export function enqueueMessage(project: string, contact: Contact, options: {
@@ -89,7 +93,7 @@ const progress: Partial<Record<Status, number>> = {
 
 export function setMessageStatus(project: string, id: string, status: Status, options: { providerId?: string; error?: string } = {}) {
   const old = get<Message>(project, 'message', id);
-  if (!old || old.direction !== 'outbound') return;
+  if (!old || old.direction !== 'outbound' || old.status === 'cancelled') return;
   const correction = ['uncertain', 'failed'].includes(old.status) && ['sent', 'delivered', 'read'].includes(status);
   const outdated = (progress[status] ?? 0) < (progress[old.status] ?? 0) && !correction;
   if (outdated) {
@@ -122,7 +126,7 @@ export function campaignSummaries(project: string, campaigns: Campaign[]): Campa
     const counts = groups.get(campaign.id) || {};
     const pending = (counts.queued || 0) + (counts.sending || 0);
     return {
-      ...campaign, counts, status: pending
+      ...campaign, counts, status: campaign.cancelledAt ? 'Cancelled' : pending
         ? (Date.parse(campaign.scheduledAt) > Date.now() ? 'Scheduled' : 'Sending')
         : (counts.failed || counts.uncertain ? 'Needs attention' : 'Completed'),
     };
@@ -133,10 +137,10 @@ function inboxPreview(message: Message) {
   return message.mediaType ? `[${message.mediaType}]` : message.text;
 }
 
-export function receiveMessage(project: string, phone: string, name: string, providerId: string, text: string, time: string,
-  existing: Contact | undefined, media?: { id: string; type: string }) {
+export function receiveMessage(project: string, sender: Contact | InboundContact, providerId: string, text: string, time: string,
+  media?: { id: string; type: string }) {
   if (!db.prepare('INSERT OR IGNORE INTO webhook_events(project,id) VALUES(?,?)').run(project, 'in:' + providerId).changes) return;
-  const contact = existing || put<Contact>(project, 'contact', { id: uid(), phone, name, optedIn: false, unread: 0, tags: [] });
+  const contact = 'id' in sender ? sender : saveInboundContact(project, sender);
   const message = put<Message>(project, 'message', {
     id: uid(), contactId: contact.id, text, status: 'received', direction: 'inbound', source: 'inbox', providerId, time,
     ...(media ? { mediaId: media.id, mediaType: media.type } : {}),
@@ -149,7 +153,7 @@ export function receiveMessage(project: string, phone: string, name: string, pro
   });
   if (contact.optedIn && !next.optedIn) log(project, 'Contact opted out', next.name, 'warning');
   log(project, 'Message received', `${message.id} · ${next.name}`, 'success');
-  if (next.botPaused || time !== next.lastInbound || /^(stop|unsubscribe|opt out)[.! ]*$/i.test(text.trim())) return;
+  if (next.botPaused || time !== next.lastInbound || /^(stop|unsubscribe|opt out)[.! ]*$/i.test(text.trim())) return message;
   const rules = all<Flow>(project, 'flow').filter(flow => flow.enabled && flow.published?.steps.length);
   const normalized = text.trim().toLowerCase();
   const flow = rules.find(item => item.published!.keyword.trim() !== '*' && normalized.includes(item.published!.keyword.trim().toLowerCase()))
@@ -234,7 +238,7 @@ function messageWhenSent(project: string, contact: Contact, message: Message) {
 async function sendJob(job: Job, project: Project, data: SendData) {
   const message = get<Message>(project.id, 'message', data.messageId);
   const contact = message && get<Contact>(project.id, 'contact', message.contactId);
-  if (!message || !contact) return removeJob(job.id);
+  if (!message || !contact || message.status === 'cancelled') return removeJob(job.id);
   if ((message.category === 'MARKETING' || message.source === 'campaign') && !contact.optedIn) return finishJob(job, data, 'failed', { error: 'Contact opted out before send.' });
   if (data.payload.type !== 'template' && project.mode === 'live' && !withinWindow(contact)) {
     return finishJob(job, data, 'failed', { error: 'Customer service window expired. Send an approved template.' });
@@ -256,10 +260,14 @@ async function sendJob(job: Job, project: Project, data: SendData) {
     return finishJob(job, data, 'failed', { error: 'The WhatsApp number assigned to this project has changed.' });
   }
   if (!project.connected || !config.accessToken) return finishJob(job, data, 'failed', { error: 'Connect and verify WhatsApp in Settings.' });
+  const phone = data.phone && contact.phone === data.phone ? data.phone : undefined;
+  const whatsappUserId = !phone && message.source !== 'otp' && message.source !== 'api' ? contact.whatsappUserId : undefined;
+  if (!phone && !whatsappUserId) return finishJob(job, data, 'failed', { error: 'The recipient address is unavailable or has changed.' });
   setMessageStatus(project.id, message.id, 'sending');
   try {
     const result = await graph<{ messages?: { id: string }[] }>(config, config.phoneNumberId + '/messages', 'POST', {
-      ...data.payload, messaging_product: 'whatsapp', to: data.phone, biz_opaque_callback_data: message.id,
+      ...data.payload, ...(phone ? { to: phone } : { recipient: whatsappUserId }),
+      messaging_product: 'whatsapp', biz_opaque_callback_data: message.id,
     });
     const providerId = result.messages?.[0]?.id;
     if (!providerId) return finishJob(job, data, 'uncertain', { error: 'Meta did not return a message ID.' });
@@ -272,7 +280,7 @@ async function sendJob(job: Job, project: Project, data: SendData) {
   } catch (error) {
     if (error instanceof ProviderError && error.status === 429 && job.attempts < 4) {
       transaction(() => {
-        db.prepare("UPDATE jobs SET state='pending',due=? WHERE id=?").run(Date.now() + 30_000 * job.attempts, job.id);
+        db.prepare("UPDATE jobs SET state='pending',due=?,started_at=NULL WHERE id=?").run(Date.now() + 30_000 * job.attempts, job.id);
         const current = get<Message>(project.id, 'message', message.id);
         if (current?.status === 'sending') put(project.id, 'message', { ...current, status: 'queued' });
         log(project.id, 'Send rate limited', message.id, 'warning');
@@ -281,51 +289,84 @@ async function sendJob(job: Job, project: Project, data: SendData) {
     }
     const rejected = error instanceof ProviderError && error.status >= 400 && error.status < 500;
     const detail = message.source === 'otp'
-      ? (error instanceof ProviderError ? `Meta rejected or interrupted the OTP request (HTTP ${error.status}).` : 'Network error while sending OTP.')
+      ? (error instanceof ProviderError ? `Meta rejected or interrupted the OTP request (HTTP ${error.status}${error.code ? `, code ${error.code}` : ''}${error.subcode ? `, subcode ${error.subcode}` : ''}).` : 'Network error while sending OTP.')
       : (error instanceof ProviderError ? error.message : 'Network error while contacting Meta.');
     finishJob(job, data, rejected ? 'failed' : 'uncertain', { error: detail });
   }
 }
 
-export function startWorker() {
-  const interrupted = db.prepare("SELECT * FROM jobs WHERE state='running'").all() as unknown as Job[];
+export const queueMode = process.env.CRM_QUEUE_MODE === 'cron' ? 'cron' : 'continuous';
+
+function recoverInterrupted() {
+  const deadline = Date.now() - 120_000;
+  const stale = "FROM jobs WHERE state='running' AND (started_at IS NULL OR started_at <= ?)";
+  if (!db.prepare(`SELECT 1 ${stale} LIMIT 1`).get(deadline)) return;
   transaction(() => {
+    const interrupted = db.prepare(`SELECT * ${stale}`).all(deadline) as unknown as Job[];
     for (const job of interrupted) {
       if (job.kind === 'send') {
         const data = JSON.parse(decrypt(job.data)) as SendData;
-        setMessageStatus(job.project, data.messageId, 'uncertain', { error: 'The server restarted during send. Await a delivery event.' });
+        setMessageStatus(job.project, data.messageId, 'uncertain', { error: 'The send was interrupted. Await a delivery event.' });
         removeJob(job.id);
       } else {
-        db.prepare("UPDATE jobs SET state='pending' WHERE id=?").run(job.id);
+        db.prepare("UPDATE jobs SET state='pending',started_at=NULL WHERE id=?").run(job.id);
       }
     }
   });
+}
+
+async function runJob(job: Job) {
+  const project = projectById(job.project);
+  if (!project) return removeJob(job.id);
+  let data: SendData | BotData | undefined;
+  try {
+    data = JSON.parse(decrypt(job.data)) as SendData | BotData;
+    if (job.kind === 'send') await sendJob(job, project, data as SendData);
+    else transaction(() => { runBot(project.id, data as BotData); removeJob(job.id); });
+  } catch (error) {
+    if (job.kind === 'send' && data && 'messageId' in data) {
+      finishJob(job, data, 'uncertain', { error: 'Internal error during send.' });
+    } else {
+      transaction(() => {
+        log(project.id, 'Queue job failed', job.kind === 'bot' && error instanceof Error ? error.message : 'The send job could not be read.', 'error');
+        removeJob(job.id);
+      });
+    }
+  }
+}
+
+export async function dispatchNow(project: string, messageId: string) {
+  if (queueMode !== 'cron') return;
+  const time = Date.now();
+  const job = db.prepare(`UPDATE jobs SET state='running',attempts=attempts+1,started_at=?
+    WHERE id=(SELECT id FROM jobs WHERE project=? AND kind='send' AND message_id=? AND state='pending' AND due<=? LIMIT 1)
+    RETURNING *`).get(time, project, messageId, time) as unknown as Job | undefined;
+  if (job) await runJob(job);
+}
+
+export async function runQueue() {
+  recoverInterrupted();
+  const deadline = Date.now() + 40_000;
+  let processed = 0;
+  while (processed < 25 && Date.now() < deadline) {
+    const time = Date.now();
+    const job = db.prepare(`UPDATE jobs SET state='running',attempts=attempts+1,started_at=?
+      WHERE id=(SELECT id FROM jobs WHERE state='pending' AND due<=? ORDER BY priority,due,rowid LIMIT 1)
+      RETURNING *`).get(time, time) as unknown as Job | undefined;
+    if (!job) break;
+    await runJob(job);
+    processed++;
+  }
+  return processed;
+}
+
+export function startWorker() {
   let busy = false;
   const tick = async () => {
     if (busy) return;
     busy = true;
     try {
-      for (let index = 0; index < 25; index++) {
-        const job = db.prepare("UPDATE jobs SET state='running',attempts=attempts+1 WHERE id=(SELECT id FROM jobs WHERE state='pending' AND due<=? ORDER BY priority,due,rowid LIMIT 1) RETURNING *").get(Date.now()) as unknown as Job | undefined;
-        if (!job) break;
-        const project = projectById(job.project);
-        if (!project) { removeJob(job.id); continue; }
-        try {
-          const data = JSON.parse(decrypt(job.data));
-          if (job.kind === 'send') await sendJob(job, project, data as SendData);
-          else transaction(() => { runBot(project.id, data as BotData); removeJob(job.id); });
-        } catch (error) {
-          if (job.kind === 'bot') {
-            transaction(() => {
-              log(project.id, 'Bot step failed', error instanceof Error ? error.message : 'Unknown error', 'error');
-              removeJob(job.id);
-            });
-          } else {
-            const data = JSON.parse(decrypt(job.data)) as SendData;
-            finishJob(job, data, 'uncertain', { error: 'Internal error during send.' });
-          }
-        }
-      }
+      await runQueue();
     } catch (error) {
       console.error('Queue iteration failed:', error instanceof Error ? error.message : error);
     } finally {

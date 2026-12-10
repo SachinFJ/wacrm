@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ArrowDown, ArrowLeft, ArrowUp, Bot, Clock3, Code2, Copy, Fingerprint, GitBranch, GripVertical, KeyRound, Link, MessageSquare, Plus, ShieldCheck, Tag, Trash2, UserRoundCheck, Zap } from 'lucide-react';
 import type { Flow, Settings as ConnectionSettings, Step, StepType } from './model';
+import { templateParameters } from './model';
 import type { PageProps } from './WorkspacePages';
 import { ParameterFields } from './Inbox';
 import { api, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, NewButton, PageTitle, Pill, Select, StatusPill } from './ui';
@@ -152,17 +153,43 @@ export function Otp({ data, refresh, notify }: PageProps) {
   const root = base(data.project.id);
   const [template, setTemplate] = useState('');
   const [phone, setPhone] = useState('');
+  const [params, setParams] = useState<string[]>([]);
   const [code, setCode] = useState('');
   const [request, setRequest] = useState<{ requestId: string; messageId: string; expiresAt: string; demoCode?: string }>();
+  const [delivery, setDelivery] = useState<{ status: string; error?: string }>();
+  const [deliveryError, setDeliveryError] = useState('');
   const [verified, setVerified] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [action, setAction] = useState<'send' | 'verify'>('send');
   const templates = data.templates.filter(item => item.category === 'AUTHENTICATION' && item.status === 'APPROVED');
+  const selectedTemplate = templates.find(item => item.id === template);
+  const messageId = request?.messageId;
+  useEffect(() => {
+    if (!messageId) return;
+    let current = true;
+    let pending = false;
+    async function checkDelivery() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const result = await api<{ status: string; error?: string }>(root + '/messages/' + messageId);
+        if (!current) return;
+        setDelivery(result);
+        setDeliveryError('');
+        if (['delivered', 'read', 'failed'].includes(result.status)) clearInterval(timer);
+      } catch (issue) { if (current) setDeliveryError((issue as Error).message); }
+      finally { pending = false; }
+    }
+    const timer = setInterval(checkDelivery, 3000);
+    void checkDelivery();
+    return () => { current = false; clearInterval(timer); };
+  }, [messageId, root]);
   async function send(event: FormEvent) {
     event.preventDefault(); setError(''); setBusy(true); setAction('send');
     try {
-      setRequest(await api(root + '/otp', 'POST', { phone, templateId: template }));
+      const issued = await api<NonNullable<typeof request>>(root + '/otp', 'POST', { phone, templateId: template, params });
+      setDelivery({ status: 'queued' }); setDeliveryError(''); setRequest(issued);
       setCode(''); setVerified(false); await refresh(); notify('OTP queued.');
     } catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
   }
@@ -181,8 +208,12 @@ export function Otp({ data, refresh, notify }: PageProps) {
         <div className="settings-heading"><span className="metric-icon tile-violet"><KeyRound size={20} /></span><div><h3>Send a verification code</h3><p>The code expires after 5 minutes.</p></div></div>
         <form className="settings-form" onSubmit={send}>
           <Field label="WhatsApp number"><input required type="tel" value={phone} onChange={event => setPhone(event.target.value)} placeholder="+91 98765 43210" /></Field>
-          <Field label="Authentication template"><Select required value={template} onChange={event => setTemplate(event.target.value)}><option value="">Choose a template</option>
+          <Field label="Authentication template"><Select required value={template} onChange={event => { setTemplate(event.target.value); setParams([]); }}><option value="">Choose a template</option>
             {templates.map(item => <option key={item.id} value={item.id}>{item.name} · {item.language}</option>)}</Select></Field>
+          {selectedTemplate && templateParameters(selectedTemplate).length > 1 && <>
+            <p className="form-hint">RelayDesk generates the first parameter as the verification code. Fill in the remaining template parameters.</p>
+            <ParameterFields template={selectedTemplate} values={params} setValues={setParams} startAt={1} />
+          </>}
           {action === 'send' && <ErrorText error={error} />}<FormActions label="Send OTP" loading={busy} />
         </form>
       </section>
@@ -191,6 +222,8 @@ export function Otp({ data, refresh, notify }: PageProps) {
         {!request ? <Empty icon={<Fingerprint size={23} />} title="No code requested" text="Send an OTP to start a verification." /> :
           <form className="settings-form" onSubmit={verify}>
             <div className="code-meta"><small>Request ID</small><code>{request.requestId}</code><small>Expires {fullTime(request.expiresAt)}</small></div>
+            {delivery && <div className="tag-list" aria-label="OTP delivery status"><StatusPill status={delivery.status} /></div>}
+            <ErrorText error={deliveryError || delivery?.error || ''} />
             {request.demoCode && !verified && <div className="feedback">Demo code <strong>{request.demoCode}</strong></div>}
             {verified ? <Pill text="Verified" tone="green" dot /> :
               <Field label="Six-digit code"><input required inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} placeholder="000000" value={code} onChange={event => setCode(event.target.value.replace(/\D/g, ''))} /></Field>}

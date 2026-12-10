@@ -10,7 +10,9 @@ export interface Project {
 export interface Contact {
   id: string;
   name: string;
-  phone: string;
+  phone?: string;
+  whatsappUserId?: string;
+  whatsappUsername?: string;
   optedIn: boolean;
   tags: string[];
   unread: number;
@@ -20,8 +22,11 @@ export interface Contact {
   botPaused?: boolean;
 }
 
+export const contactAddress = (contact: Contact) => contact.phone ? '+' + contact.phone
+  : contact.whatsappUsername ? '@' + contact.whatsappUsername : contact.whatsappUserId || '';
+
 export type Category = 'MARKETING' | 'UTILITY' | 'AUTHENTICATION';
-export type Status = 'queued' | 'sending' | 'accepted' | 'sent' | 'delivered' | 'read' | 'failed' | 'uncertain' | 'received';
+export type Status = 'queued' | 'sending' | 'accepted' | 'sent' | 'delivered' | 'read' | 'failed' | 'uncertain' | 'received' | 'cancelled';
 
 export interface Template {
   id: string;
@@ -64,12 +69,13 @@ export interface Campaign {
   scheduledAt: string;
   createdAt: string;
   total: number;
+  cancelledAt?: string;
   timezone?: string;
 }
 
 export interface CampaignSummary extends Campaign {
   counts: Record<string, number>;
-  status: 'Scheduled' | 'Sending' | 'Completed' | 'Needs attention';
+  status: 'Scheduled' | 'Sending' | 'Completed' | 'Needs attention' | 'Cancelled';
 }
 
 export type StepType = 'reply' | 'template' | 'wait' | 'tag' | 'handoff' | 'condition';

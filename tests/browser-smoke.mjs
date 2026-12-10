@@ -19,12 +19,12 @@ const socket = createServer();
 await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
 const { port } = socket.address();
 await new Promise(resolve => socket.close(resolve));
-const processEnv = { ...process.env, PORT: String(port), CRM_DEMO: '1', CRM_DATA_DIR: directory };
+const processEnv = { ...process.env, PORT: String(port), CRM_HOST: '127.0.0.1', CRM_DEMO: '1', CRM_DATA_DIR: directory };
 const server = spawn(process.execPath, ['dist/server.mjs'], { env: processEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 let browser;
 try {
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('Could not start the compiled app. Run npm run build first.')), 5000);
+    const timer = setTimeout(() => reject(new Error('Could not start the compiled app. Run npm run build first.')), 15000);
     server.stdout.on('data', chunk => { if (String(chunk).includes('RelayDesk listening')) { clearTimeout(timer); resolve(); } });
     server.once('exit', code => { clearTimeout(timer); reject(new Error('RelayDesk exited with code ' + code)); });
   });
@@ -36,17 +36,19 @@ try {
   const origin = 'http://127.0.0.1:' + port;
   await page.goto(origin);
   const go = async label => page.getByRole('navigation').getByRole('link', { name: label, exact: true }).click();
+  await page.getByRole('heading', { name: 'Create your first project' }).waitFor();
+  await page.getByRole('main').getByRole('button', { name: 'Add project', exact: true }).click();
+  await page.getByLabel('Project name').fill('Field Service');
+  await page.getByRole('button', { name: 'Create project', exact: true }).click();
+  await page.getByRole('heading', { name: 'Field Service', exact: true }).waitFor();
   await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
   const background = selector => page.locator(selector).first().evaluate(element => getComputedStyle(element).backgroundColor);
   assert.equal(await background('.hero'), 'rgb(0, 71, 247)');
   assert.equal(await background('.art-token-send'), 'rgb(250, 72, 2)');
   assert.equal(await background('.metric'), 'rgb(255, 255, 255)');
+  assert.deepEqual(await page.locator('.metric-value').allTextContents(), ['0', '0', '—', '0']);
   await page.getByLabel('Activity date range').selectOption('30');
   await page.getByRole('img', { name: /sent and/ }).waitFor();
-  await page.getByRole('button', { name: 'Add project', exact: true }).click();
-  await page.getByLabel('Project name').fill('Field Service');
-  await page.getByRole('button', { name: 'Create project', exact: true }).click();
-  await page.getByRole('heading', { name: 'Field Service', exact: true }).waitFor();
   await page.reload();
   await page.getByRole('heading', { name: 'Field Service', exact: true }).waitFor();
 
@@ -84,6 +86,18 @@ try {
   await syncDialog.getByText(/This project is in demo mode/).waitFor();
   assert.match(await syncDialog.getByRole('link', { name: 'Open WhatsApp Manager' }).getAttribute('href'), /message-templates/);
   await syncDialog.getByRole('button', { name: 'Close', exact: true }).click();
+  async function createTemplate(name, category, body) {
+    await page.getByRole('button', { name: 'New demo template' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Create demo template' });
+    await dialog.getByLabel('Template name').fill(name);
+    await dialog.getByLabel('Category', { exact: true }).selectOption(category);
+    await dialog.getByLabel('Message body').fill(body);
+    await dialog.getByRole('button', { name: 'Create template', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+  }
+  await createTemplate('login_code', 'AUTHENTICATION', '{{1}} is your verification code. Support: {{2}}.');
+  await createTemplate('service_offer', 'MARKETING', 'Hi {{1}}, we have a new service offer.');
+  await createTemplate('service_update', 'UTILITY', 'Hi {{1}}, your service {{2}} is confirmed.');
   await page.getByLabel('Filter by category').selectOption('AUTHENTICATION');
   await page.getByRole('button', { name: 'Preview', exact: true }).click();
   await page.getByRole('dialog').getByText(/your verification code/).waitFor();
@@ -93,22 +107,39 @@ try {
   await page.getByRole('button', { name: /Create a campaign/ }).click();
   await page.getByRole('dialog').getByRole('heading', { name: 'Create campaign' }).waitFor();
   await page.getByLabel('Campaign name').fill('Service reminder');
-  await page.getByLabel('Template', { exact: true }).selectOption({ label: 'weekend_collection · en' });
+  await page.getByLabel('Template', { exact: true }).selectOption({ label: 'service_offer · en' });
   await page.getByLabel('Parameter {{1}}').fill('{{name}}');
   await page.getByLabel('Audience tag').selectOption({ label: 'Service' });
   await page.getByRole('button', { name: 'Queue campaign', exact: true }).click();
   await page.getByRole('button', { name: 'View Service reminder campaign' }).click();
   await page.getByRole('dialog').getByText('Ayesha Rao', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.getByRole('button', { name: 'New campaign', exact: true }).click();
+  await page.getByLabel('Campaign name').fill('Cancel this campaign');
+  await page.getByLabel('Template', { exact: true }).selectOption({ label: 'service_offer · en' });
+  await page.getByLabel('Parameter {{1}}').fill('{{name}}');
+  const localSchedule = await page.evaluate(() => {
+    const due = new Date(Date.now() + 60 * 60_000);
+    return new Date(due.getTime() - due.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  });
+  await page.getByLabel('Schedule for').fill(localSchedule);
+  await page.getByRole('button', { name: 'Schedule campaign', exact: true }).click();
+  await page.getByRole('button', { name: 'View Cancel this campaign campaign' }).click();
+  await page.getByRole('button', { name: 'Cancel queued messages', exact: true }).click();
+  await page.getByRole('button', { name: 'Confirm cancellation', exact: true }).click();
+  await page.getByRole('dialog').getByRole('row', { name: /Ayesha Rao cancelled/i }).waitFor();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
 
   await go('OTP & verification');
   await page.getByLabel('WhatsApp number').fill('919000090341');
   await page.getByLabel('Authentication template').selectOption({ label: 'login_code · en' });
+  await page.getByLabel('Parameter {{2}}').fill('support@example.com');
   await page.getByRole('button', { name: 'Send OTP', exact: true }).click();
   const demoCode = page.locator('.feedback strong');
   await demoCode.waitFor();
   const code = await demoCode.textContent();
   assert.match(code, /^\d{6}$/);
+  await page.getByLabel('OTP delivery status').getByText('Delivered', { exact: true }).waitFor();
   await page.getByLabel('Six-digit code').fill(code);
   await page.getByRole('button', { name: 'Verify code', exact: true }).click();
   await page.getByText('Verified', { exact: true }).waitFor();
@@ -147,7 +178,7 @@ try {
   assert.match(sentOtp.demoCode, /^\d{6}$/);
   const verified = await curl('Verify OTP request', { REPLACE_WITH_REQUEST_ID: sentOtp.requestId, '012345': sentOtp.demoCode });
   assert.deepEqual(verified, { verified: true });
-  await page.getByLabel('Utility template').selectOption({ label: 'shipping_update · en' });
+  await page.getByLabel('Utility template').selectOption({ label: 'service_update · en' });
   const utility = await curl('Send utility message request');
   const delivery = await curl('Check delivery request', { REPLACE_WITH_MESSAGE_ID: utility.id });
   assert.equal(delivery.id, utility.id);
@@ -159,16 +190,24 @@ try {
     nodeHelper + '\n' + nodeExample + '\nconsole.log(JSON.stringify(message));'], { env: backendEnv, timeout: 5000 });
   assert.equal(JSON.parse(retried.stdout).id, utility.id);
 
-  await page.getByRole('button', { name: 'Switch project', exact: true }).click();
-  await page.getByRole('button', { name: /Store Operations/ }).click();
+  await page.getByRole('button', { name: 'Add project', exact: true }).click();
+  await page.getByLabel('Project name').fill('Returns');
+  await page.getByRole('button', { name: 'Create project', exact: true }).click();
+  await page.getByRole('heading', { name: 'Returns', exact: true }).waitFor();
   await go('Contacts');
-  await page.getByText('Ananya Sharma', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'No contacts found' }).waitFor();
   assert.equal(await page.getByText('Ayesha Rao', { exact: true }).count(), 0);
+  await page.getByRole('button', { name: 'Import CSV', exact: true }).click();
+  await page.getByLabel('CSV file').setInputFiles({ name: 'returns.csv', mimeType: 'text/csv',
+    buffer: Buffer.from('name,phone,opted_in,tags\nMira Shah,12025550114,yes,Returns\nMira Duplicate,12025550114,yes,Returns\n') });
+  await page.getByRole('button', { name: 'Import contacts', exact: true }).click();
+  await page.getByText('Mira Shah', { exact: true }).waitFor();
+  assert.equal(await page.getByText('Mira Duplicate', { exact: true }).count(), 0);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
   await go('Inbox');
-  await page.getByRole('button', { name: /Ananya Sharma/ }).click();
+  await page.getByRole('button', { name: /Mira Shah/ }).click();
   await page.getByRole('button', { name: 'Back to conversations' }).waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
   await page.getByRole('button', { name: 'Back to conversations' }).click();

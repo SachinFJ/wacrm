@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ArrowLeft, Bot, Check, CheckCheck, CircleAlert, Clock3, FileText, FlaskConical, MessageCircle, Paperclip, Send, UserRound } from 'lucide-react';
-import { templateParameters } from './model';
+import { contactAddress, templateParameters } from './model';
 import type { Contact, Message, ProjectData, Template } from './model';
 import { api, Avatar, base, Button, Empty, ErrorText, Field, FormActions, fullTime, IconButton, Modal, PageTitle, Pill, SearchBox, Select, shortTime } from './ui';
 
-export function ParameterFields({ template, values, setValues }: { template?: Template; values: string[]; setValues: (values: string[]) => void }) {
+export function ParameterFields({ template, values, setValues, startAt = 0 }: { template?: Template; values: string[]; setValues: (values: string[]) => void; startAt?: number }) {
   if (!template) return null;
-  const keys = templateParameters(template);
+  const keys = templateParameters(template).slice(startAt);
   return <div className="parameter-fields">
     <div className="template-preview">{template.body || 'The content is managed by WhatsApp.'}</div>
     {keys.map((key, index) => <Field key={key} label={`Parameter {{${key}}}`}><input required maxLength={1024} value={values[index] || ''} onChange={event => {
@@ -24,7 +24,7 @@ interface Props {
 
 function MessageStatus({ message }: { message: Message }) {
   if (message.direction === 'inbound') return null;
-  if (message.status === 'failed' || message.status === 'uncertain') {
+  if (message.status === 'failed' || message.status === 'uncertain' || message.status === 'cancelled') {
     return <CircleAlert size={14} className="message-failed" aria-label={message.error || message.status} />;
   }
   if (message.status === 'queued' || message.status === 'sending') return <Clock3 size={13} aria-label={message.status} />;
@@ -52,7 +52,7 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
   const bottom = useRef<HTMLDivElement>(null);
   const people = [...data.contacts].sort((one, two) => (two.lastMessage || '').localeCompare(one.lastMessage || '') || one.name.localeCompare(two.name));
   const visible = people.filter(item => (filter !== 'unread' || item.unread > 0) &&
-    [item.name, item.phone, item.lastText].some(value => value?.toLowerCase().includes(query.toLowerCase())));
+    [item.name, contactAddress(item), item.whatsappUsername, item.whatsappUserId, item.lastText].some(value => value?.toLowerCase().includes(query.toLowerCase())));
   const contact = people.find(item => item.id === activeContact) || people[0];
   const root = base(data.project.id);
   const contactPath = contact && `${root}/contacts/${contact.id}`;
@@ -144,7 +144,7 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
             <button onClick={() => setFilter('unread')} className={filter === 'unread' ? 'selected' : ''}>Unread</button></div></div>
         <div className="thread-items">
           {visible.map((item, index) => <button className={`thread-row ${item.id === contact?.id ? 'active' : ''}`} key={item.id} onClick={() => choose(item)}>
-            <Avatar name={item.name} index={index} /><span className="ellipsis"><strong>{item.name}</strong><small>{item.lastText || '+' + item.phone}</small></span>
+            <Avatar name={item.name} index={index} /><span className="ellipsis"><strong>{item.name}</strong><small>{item.lastText || contactAddress(item)}</small></span>
             <span className="thread-time">{shortTime(item.lastMessage)}{item.unread > 0 && <b>{item.unread}</b>}</span>
           </button>)}
           {!visible.length && <Empty icon={<MessageCircle size={21} />} title="No chats found" text="Try a different search or add a contact." />}
@@ -154,7 +154,7 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
         {!contact ? <Empty icon={<MessageCircle size={29} />} title="Your inbox is empty" text="New conversations will appear here." /> : <>
           <div className="thread-header">
             <IconButton label="Back to conversations" className="icon-button mobile-back" onClick={() => setMobileThread(false)}><ArrowLeft size={20} /></IconButton>
-            <Avatar name={contact.name} /><div className="ellipsis"><strong>{contact.name}</strong><small>+{contact.phone}</small></div>
+            <Avatar name={contact.name} /><div className="ellipsis"><strong>{contact.name}</strong><small>{contactAddress(contact)}</small></div>
             <div className="thread-actions">
               {isDemo && <IconButton label="Simulate incoming message" onClick={() => openModal('simulate')}><FlaskConical size={18} /></IconButton>}
               <IconButton label="Contact details" onClick={() => openModal('contact')}><UserRound size={18} /></IconButton>
@@ -221,7 +221,7 @@ export function Inbox({ data, activeContact, selectContact, refresh, notify }: P
     </Modal>}
     {modal === 'contact' && contact && <Modal title="Contact details" onClose={() => setModal(null)}>
       <div className="modal-form">
-        <div className="detail-person"><Avatar name={contact.name} size="large" /><div><strong>{contact.name}</strong><p>+{contact.phone}</p></div></div>
+        <div className="detail-person"><Avatar name={contact.name} size="large" /><div><strong>{contact.name}</strong><p>{contactAddress(contact)}</p></div></div>
         <div className="tag-list">{contact.tags.map(tag => <Pill key={tag} text={tag} tone="violet" />)}</div>
         <label className="check-field"><input type="checkbox" checked={contact.optedIn} onChange={event => void updateContact({ optedIn: event.target.checked })} /> Opted in to WhatsApp campaigns</label>
         <label className="check-field"><input type="checkbox" checked={Boolean(contact.botPaused)} onChange={event => void updateContact({ botPaused: event.target.checked })} /> Pause the bot for this contact</label>

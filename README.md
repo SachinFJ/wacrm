@@ -4,6 +4,14 @@ A private WhatsApp CRM for one owner. One login can manage any number of project
 
 The application uses TypeScript, React, Express and Node's built-in SQLite driver. SQLite stores project data and the send queue on disk. Use one running RelayDesk process per database directory.
 
+| Path | Responsibility |
+| --- | --- |
+| `src/` | React pages and browser components |
+| `server/index.ts` | Express API, owner login, integration keys, OTP and WhatsApp webhooks |
+| `server/messaging.ts` | Queue processing, Meta requests, delivery status and bot execution |
+| `server/store.ts` | SQLite schema, project records and credential encryption |
+| `dist/server.mjs` | Built Node.js server that serves the API and `dist/client/` |
+
 ## Run locally from VS Code
 
 Install Git and Node.js 24. Open a terminal in the folder where you want to create `wacrm`.
@@ -17,11 +25,23 @@ npm test
 npm run start:demo
 ```
 
-Open `http://127.0.0.1:3000`. The demo uses its own database in `data/demo` and simulates sending. Stop the running server with `Ctrl+C` before restarting it. In Windows PowerShell, use `npm.cmd` in place of `npm` if the execution policy blocks `npm.ps1`.
+Open `http://127.0.0.1:3000`. This local test workspace uses `data/test` and starts empty on first run. Create a project, then add a test contact and create the templates you want to exercise under **Templates → New demo template**. The inbox, charts and logs use the records created by your actions. Test mode simulates WhatsApp delivery. The `CRM_DATA_DIR` environment variable can point to a different test workspace. Stop the server with `Ctrl+C`. In Windows PowerShell, use `npm.cmd` if the execution policy blocks `npm.ps1`.
 
 For an existing checkout, open that folder and run `git pull --ff-only origin main`. Run `npm ci`, `npm run build` and the tests again after pulling.
 
 To run in owner mode, copy `.env.example` to `.env`, set `CRM_HOST=127.0.0.1` for local access, then run `npm start`. Create a password with at least 12 characters on first launch. For a server exposed over HTTPS, set a strong random `CRM_SETUP_TOKEN` before exposing the application and use a persistent `CRM_DATA_DIR`. Set `CRM_TRUST_PROXY=1` when exactly one trusted reverse proxy sets forwarded headers in front of RelayDesk.
+
+## Deploy as a Hostinger Node.js Web App
+
+Use the Express framework preset, Node.js 24, `npm run build` and `dist/server.mjs` as the entry file. In hPanel, set `CRM_DEMO=0`, `CRM_QUEUE_MODE=cron` and a random `CRM_SETUP_TOKEN`. Set `CRM_TRUST_PROXY=1` when the service is behind one trusted HTTPS proxy. Cron mode uses `~/.relaydesk` by default, outside the deployment folder. Set an absolute `CRM_DATA_DIR` if hosting more than one RelayDesk instance under the same account.
+
+Set a one-minute cron job using your account and domain paths. The environment file lets the cron command read the same settings as the web service.
+
+```sh
+/opt/alt/alt-nodejs24/root/bin/node --env-file=/home/USER/domains/DOMAIN/hbuilds/config/.env /home/USER/domains/DOMAIN/hbuilds/current/nodejs/dist/server.mjs --queue-once
+```
+
+In this mode, inbox and integration sends and OTPs are submitted during their request. The cron command processes due campaigns, automations and eligible retries in batches. Open the cron output after deployment to confirm the command runs. The Git branch selected in hPanel controls which pushes deploy automatically.
 
 ## Connect a project to WhatsApp
 
@@ -33,8 +53,9 @@ To run in owner mode, copy `.env.example` to `.env`, set `CRM_HOST=127.0.0.1` fo
 
 ## Use the workspace
 
-- **Inbox:** Search chats, send text, templates and supported files, inspect delivery status and pause or resume automation per contact. Live free-form sends require an open 24-hour customer service window.
+- **Inbox:** Search chats, send text, templates and supported files, inspect delivery status and pause or resume automation per contact. The inbox can receive and reply to WhatsApp users identified by a business-scoped user ID. OTP uses the recipient’s international number. Live free-form sends require an open 24-hour customer service window.
 - **Contacts and campaigns:** Add contacts or import a CSV with `name,phone,opted_in,tags`. Use international phone numbers. Tags in a CSV are separated with `|`. Campaigns are limited to opted-in contacts, rechecked at send time. Recipients can reply `STOP` or `UNSUBSCRIBE` to opt out.
+- **Campaign controls:** Open a campaign to see recipient status as the queue runs. Choose **Cancel queued messages** to stop pending sends. Messages already handed to WhatsApp can still be delivered. Campaign creation accepts an optional UUID in `Idempotency-Key` for retries with the same request body.
 - **Bots:** Create a flow with a keyword trigger. Add replies, templates, conditional branches, delays, tags or handoff steps. Use `{{name}}` and `{{phone}}` where the UI supports substitution. Publish a draft to make it active.
 - **OTP and logs:** OTP codes expire after five minutes, include resend and attempt limits, and can only be verified once. Production codes are not shown in the panel or written to activity logs. The Activity log can export the full project log.
 - **Delivery:** Queued jobs survive a restart. A send with an ambiguous result appears as **Uncertain**. Look for a later provider delivery event before deciding whether a customer needs to receive the message again.
@@ -54,21 +75,28 @@ Send the header `Authorization: Bearer <project-key>` with each request and `Con
 
 Use the recipient’s international phone number. OTPs expire after five minutes, support five verification attempts, and can only be verified once. Save the `requestId` against the corresponding login request. The API limits OTP requests to one per minute and five per hour per recipient in each project.
 
+RelayDesk generates the first authentication template parameter as the OTP. For a template with extra body parameters, supply their values in the optional `params` array using the format the template expects. For a second parameter that expects a support phone number, pass `"params": ["+12025550123"]`.
+
 Send one string per utility template variable in its displayed order. Omit `params` or send `[]` for templates without variables. Use a stable, unique `eventId` per utility notification within the project. Retrying it with the same ID returns the same message. A `202` means queued. Poll the outbound status endpoint to confirm delivery. Use `delivered` or `read` as confirmation and inspect `error` for `failed` or `uncertain` outcomes.
 
 Errors use `{ "error": "…" }`. Check payloads for `400`, credentials for `401`, project or record IDs for `404`, the WhatsApp connection for `409`, and OTP resend limits for `429`. Rotating a project API key immediately revokes the old key.
 
 ## Persistence and checks
 
-Back up the SQLite database with a snapshot-aware SQLite backup mechanism or while RelayDesk is stopped. Keep the encryption key in a separate protected backup. Restoring the database without its matching key cannot recover stored credentials.
+Back up `relaydesk.sqlite` with a snapshot-aware mechanism or while RelayDesk is stopped. Keep the matching `master.key` file or deployment-managed `CRM_MASTER_KEY` in a separate protected backup. Restore to a separate data directory first. Keep the production sender offline on the restored copy until you intend to process any pending jobs in that snapshot.
 
 ```sh
-npm run typecheck
-npm test
-npm run build
-npm run test:browser
+npm ci
+npx playwright-core install chromium
+npm run verify
 ```
 
 The browser check uses `/usr/bin/chromium` when available. On other systems, install Chromium with `npx playwright-core install chromium` or set `CHROMIUM_PATH` to your Chromium executable. The check runs the documented cURL examples in a POSIX shell. On Windows it uses Git for Windows' `sh.exe` from the default install directory. Set `CRM_TEST_SHELL` to the full path of `sh.exe` if Git is installed elsewhere.
 
-The API tests use temporary data directories and simulated delivery. They also test private login, signed webhook routing, duplicate events, project isolation and the Cloud API request format with a mocked Meta service. A live Meta account and a real recipient are required to verify actual carrier or device delivery.
+`npm run verify` runs the API regression suite, production build and desktop/mobile Chromium tests. Tests use fresh temporary databases and simulated delivery. The private API test verifies signed webhook routing, the Cloud API request format with a mocked Meta service, and restoring a SQLite snapshot and its matching key. Use a Meta test sender, test recipients and an HTTPS webhook endpoint to check actual WhatsApp delivery before switching a business number.
+
+If PowerShell uses Node.js 22, run the suite with Node.js 24 through npm. This uses Node.js 24 for the command and its child processes.
+
+```powershell
+npm.cmd exec --yes --package=node@24.24.0 -- npm.cmd run verify
+```

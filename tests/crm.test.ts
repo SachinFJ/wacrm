@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { backup, DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
-import type { Message, Project, ProjectData, Settings } from '../src/model';
+import type { Contact, Message, Project, ProjectData, Settings, Template } from '../src/model';
 
 async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   for (let index = 0; index < 65; index++) {
@@ -19,8 +21,8 @@ async function poll<T>(run: () => Promise<T>, done: (result: T) => boolean) {
   throw new Error('Expected state was not reached.');
 }
 
-async function fixture(mode: 'demo' | 'live') {
-  const directory = await mkdtemp(join(tmpdir(), 'relaydesk-test-'));
+async function fixture(mode: 'demo' | 'live', restoredDirectory?: string, queueMode = 'continuous') {
+  const directory = restoredDirectory ?? await mkdtemp(join(tmpdir(), 'relaydesk-test-'));
   const socket = createServer();
   await new Promise<void>(resolve => socket.listen(0, '127.0.0.1', resolve));
   const address = socket.address();
@@ -33,22 +35,26 @@ async function fixture(mode: 'demo' | 'live') {
   async function start() {
     const preloads = mode === 'live' ? ['--import', './tests/meta-fixture.mjs'] : [];
     child = spawn(process.execPath, ['--import', 'tsx', ...preloads, 'server/index.ts'], {
-      env: { ...process.env, PORT: String(port), CRM_DEMO: mode === 'demo' ? '1' : '0',
-        CRM_DATA_DIR: directory, CRM_TRUST_PROXY: '0', CRM_SETUP_TOKEN: 'test-bootstrap-key' },
+      env: { ...process.env, PORT: String(port), CRM_HOST: '127.0.0.1', CRM_DEMO: mode === 'demo' ? '1' : '0',
+        CRM_DATA_DIR: directory, CRM_QUEUE_MODE: queueMode, CRM_TRUST_PROXY: '0', CRM_SETUP_TOKEN: 'test-bootstrap-key', CRM_MASTER_KEY: undefined },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
     child.stderr?.on('data', chunk => { stderr += chunk; });
     await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('RelayDesk failed to start: ' + stderr)), 6000);
+      const timeout = setTimeout(() => reject(new Error('RelayDesk failed to start: ' + stderr)), 15_000);
       child.stdout?.on('data', chunk => {
         if (String(chunk).includes('RelayDesk listening')) { clearTimeout(timeout); resolve(); }
       });
-      child.once('exit', () => { clearTimeout(timeout); reject(new Error(stderr)); });
+      child.once('error', error => { clearTimeout(timeout); reject(error); });
+      child.once('exit', (code, signal) => {
+        clearTimeout(timeout);
+        reject(new Error(`RelayDesk exited during startup (${signal ?? code}): ${stderr}`));
+      });
     });
   }
   async function stop() {
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
     await new Promise<void>(resolve => { child.once('exit', () => resolve()); child.kill('SIGTERM'); });
   }
   async function raw(path: string, method = 'GET', body?: unknown, headers: Record<string, string> = {}) {
@@ -67,19 +73,67 @@ async function fixture(mode: 'demo' | 'live') {
     assert.ok(response.ok, `HTTP ${response.status}: ${JSON.stringify(result)}`);
     return result as T;
   }
-  await start();
-  return { raw, request, restart: async () => { await stop(); await start(); },
-    close: async () => { await stop(); await rm(directory, { recursive: true, force: true }); } };
+  async function close() {
+    await stop();
+    await rm(directory, { recursive: true, force: true });
+  }
+  try {
+    await start();
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  return {
+    raw, request, restart: async () => { await stop(); await start(); }, close,
+    async runQueueOnce() {
+      return promisify(execFile)(process.execPath, ['--import', 'tsx', 'server/index.ts', '--queue-once'], {
+        env: { ...process.env, CRM_DATA_DIR: directory, CRM_DEMO: '1', CRM_QUEUE_MODE: 'cron', CRM_MASTER_KEY: undefined },
+        timeout: 15_000,
+      });
+    },
+    makeRetryDue(messageId: string) {
+      const db = new DatabaseSync(join(directory, 'relaydesk.sqlite'));
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        assert.equal(db.prepare("UPDATE jobs SET due=? WHERE message_id=? AND state='pending' AND attempts=1")
+          .run(Date.now(), messageId).changes, 1);
+      } finally { db.close(); }
+    },
+    async snapshot() {
+      const destination = await mkdtemp(join(tmpdir(), 'relaydesk-restore-'));
+      const db = new DatabaseSync(join(directory, 'relaydesk.sqlite'), { readOnly: true });
+      try {
+        await backup(db, join(destination, 'relaydesk.sqlite'));
+        await copyFile(join(directory, 'master.key'), join(destination, 'master.key'));
+      } catch (error) {
+        await rm(destination, { recursive: true, force: true });
+        throw error;
+      } finally { db.close(); }
+      return destination;
+    },
+    expireOtp(requestId: string) {
+      const db = new DatabaseSync(join(directory, 'relaydesk.sqlite'));
+      try {
+        db.exec('PRAGMA busy_timeout=5000');
+        assert.equal(db.prepare('UPDATE otp SET expires=? WHERE id=?').run(Date.now() - 1000, requestId).changes, 1);
+      } finally { db.close(); }
+    },
+  };
 }
 
 test('personal projects isolate contacts, bots, OTP, campaign delivery and events across restarts', async () => {
   const env = await fixture('demo');
   try {
     const { request, raw } = env;
+    assert.deepEqual(await request('/projects'), []);
     const first = await request<Project>('/projects', 'POST', { name: 'First store' });
     const second = await request<Project>('/projects', 'POST', { name: 'Second store' });
     const firstPath = '/projects/' + first.id;
     const secondPath = '/projects/' + second.id;
+    const empty = await request<ProjectData>(firstPath);
+    assert.equal(empty.stats.sent, 0);
+    assert.equal(empty.stats.received, 0);
+    assert.deepEqual([empty.contacts, empty.templates, empty.campaigns, empty.flows], [[], [], [], []]);
     const person = await request<{ id: string }>(firstPath + '/contacts', 'POST', { name: 'Casey', phone: '+91 90000 12345', optedIn: true, tags: ['Retail'] });
     const other = await request<{ id: string }>(secondPath + '/contacts', 'POST', { name: 'Different Casey', phone: '+91 90000 12345' });
     assert.notEqual(person.id, other.id);
@@ -98,10 +152,12 @@ test('personal projects isolate contacts, bots, OTP, campaign delivery and event
     assert.equal(file.headers.get('content-type'), 'image/png');
     assert.equal(Buffer.from(await file.arrayBuffer()).toString('base64'), png);
 
-    const firstData = await request<ProjectData>(firstPath);
-    const auth = firstData.templates.find(template => template.category === 'AUTHENTICATION')!;
-    const marketing = firstData.templates.find(template => template.category === 'MARKETING')!;
-    const utility = firstData.templates.find(template => template.category === 'UTILITY')!;
+    assert.deepEqual((await request<ProjectData>(firstPath)).templates, []);
+    const createTemplate = (name: string, category: Template['category'], body: string) =>
+      request<Template>(firstPath + '/templates', 'POST', { name, category, body, language: 'en' });
+    const auth = await createTemplate('login_code', 'AUTHENTICATION', '{{1}} is your verification code.');
+    const marketing = await createTemplate('retail_update', 'MARKETING', 'Hi {{1}}, our new collection is available.');
+    const utility = await createTemplate('order_update', 'UTILITY', 'Hi {{1}}, your order {{2}} is ready.');
     const otp = await request<{ requestId: string; demoCode: string; messageId: string }>(firstPath + '/otp', 'POST', { phone: '919000012345', templateId: auth.id });
     const otpDelivered = await poll(conversation, result => result.messages.some(message => message.id === otp.messageId && message.status === 'delivered'));
     assert.ok(otpDelivered.messages.find(message => message.id === otp.messageId)?.text.startsWith('Verification code'));
@@ -116,20 +172,36 @@ test('personal projects isolate contacts, bots, OTP, campaign delivery and event
     const utilityPath = '/integrations/' + first.id + '/messages';
     assert.equal((await raw(utilityPath, 'POST', update)).status, 401);
     assert.equal((await raw('/integrations/' + second.id + '/messages', 'POST', update, headers)).status, 401);
-    const one = await request<{ id: string }>(utilityPath, 'POST', update, headers);
-    const two = await request<{ id: string }>(utilityPath, 'POST', update, headers);
+    const [one, two] = await Promise.all([
+      request<{ id: string }>(utilityPath, 'POST', update, headers),
+      request<{ id: string }>(utilityPath, 'POST', update, headers),
+    ]);
     assert.equal(one.id, two.id);
     assert.ok((await request(firstPath + '/settings') as Settings).hasApiKey);
 
-    const scheduledAt = new Date(Date.now() + 2400).toISOString();
+    const unsubscribing = await request<Contact>(firstPath + '/contacts', 'POST', {
+      name: 'Opting out', phone: '+1 202 555 0101', optedIn: true, tags: ['Retail'],
+    });
+    await request(firstPath + '/contacts', 'POST', {
+      name: 'Outside audience', phone: '+1 202 555 0102', optedIn: true, tags: ['Wholesale'],
+    });
+    await request(firstPath + '/contacts', 'POST', {
+      name: 'No consent', phone: '+1 202 555 0103', tags: ['Retail'],
+    });
+    const scheduledAt = new Date(Date.now() + 3000).toISOString();
     const campaign = await request<{ id: string }>(firstPath + '/campaigns', 'POST', {
       name: 'Retail launch', templateId: marketing.id, params: ['{{name}}'], tag: 'Retail', scheduledAt,
     });
+    await request(firstPath + '/simulate', 'POST', { contactId: unsubscribing.id, text: 'STOP' });
     await env.restart();
     const readCampaign = () => request<Message[]>(firstPath + '/campaigns/' + campaign.id + '/messages');
-    const delivery = await poll(readCampaign, items => items[0]?.status === 'delivered');
-    assert.equal(delivery.length, 1);
-    assert.match(delivery[0].text, /Casey/);
+    const delivery = await poll(readCampaign, items => items.length === 2 && items.every(item => ['delivered', 'failed'].includes(item.status)));
+    const sent = delivery.find(item => item.contactId === person.id);
+    assert.equal(sent?.status, 'delivered');
+    assert.match(sent.text, /Casey/);
+    const skipped = delivery.find(item => item.contactId === unsubscribing.id);
+    assert.equal(skipped?.status, 'failed');
+    assert.match(skipped.error || '', /opted out/i);
     const searchable = await request<{ logs: { event: string }[]; hasMore: boolean }>(firstPath + '/logs?query=OTP+verified&level=success');
     assert.equal(searchable.logs.length, 1);
     assert.equal(searchable.logs[0].event, 'OTP verified');
@@ -140,6 +212,140 @@ test('personal projects isolate contacts, bots, OTP, campaign delivery and event
     assert.equal(secondData.stats.contacts, 1);
     assert.equal(secondData.flows.length, 0);
     assert.equal(secondData.campaigns.length, 0);
+
+    const draft = { name: 'Do not send', templateId: marketing.id, params: ['{{name}}'], scheduledAt: new Date(Date.now() + 600_000).toISOString() };
+    const requestHeaders = { 'Idempotency-Key': randomUUID() };
+    const [scheduled, replay] = await Promise.all([
+      request<{ id: string }>(firstPath + '/campaigns', 'POST', draft, requestHeaders),
+      request<{ id: string }>(firstPath + '/campaigns', 'POST', draft, requestHeaders),
+    ]);
+    assert.equal(scheduled.id, replay.id);
+    assert.equal((await raw(firstPath + '/campaigns', 'POST', { ...draft, name: 'Different campaign' }, requestHeaders)).status, 409);
+    const scheduledPath = '/campaigns/' + scheduled.id;
+    assert.equal((await raw(secondPath + scheduledPath + '/cancel', 'POST')).status, 404);
+    const legacyDirectory = await env.snapshot();
+    const legacyDatabase = new DatabaseSync(join(legacyDirectory, 'relaydesk.sqlite'));
+    try {
+      legacyDatabase.exec('DROP INDEX jobs_message; ALTER TABLE jobs DROP COLUMN message_id');
+    } finally { legacyDatabase.close(); }
+    const upgraded = await fixture('demo', legacyDirectory);
+    try {
+      const [queued] = await upgraded.request<Message[]>(firstPath + scheduledPath + '/messages');
+      assert.equal(queued.status, 'queued');
+      await upgraded.request(firstPath + scheduledPath + '/cancel', 'POST');
+      const migratedDatabase = new DatabaseSync(join(legacyDirectory, 'relaydesk.sqlite'), { readOnly: true });
+      try {
+        assert.equal(migratedDatabase.prepare('SELECT 1 FROM jobs WHERE message_id=?').get(queued.id), undefined);
+      } finally { migratedDatabase.close(); }
+    } finally { await upgraded.close(); }
+    const cancelled = await request<{ cancelledAt: string }>(firstPath + scheduledPath + '/cancel', 'POST');
+    assert.deepEqual(await request(firstPath + scheduledPath + '/cancel', 'POST'), cancelled);
+    await env.restart();
+    const cancelledMessages = await request<Message[]>(firstPath + scheduledPath + '/messages');
+    assert.ok(cancelledMessages.length > 0 && cancelledMessages.every(message => message.status === 'cancelled'));
+    const summary = (await request<ProjectData>(firstPath)).campaigns.find(item => item.id === scheduled.id);
+    assert.equal(summary?.status, 'Cancelled');
+    assert.equal(summary.counts.cancelled, cancelledMessages.length);
+  } finally { await env.close(); }
+});
+
+test('bulk import and queue processing deliver once to 250 opted-in test contacts', async () => {
+  const env = await fixture('demo');
+  try {
+    const { request } = env;
+    const project = await request<Project>('/projects', 'POST', { name: 'Broadcast volume test' });
+    const root = '/projects/' + project.id;
+    const audience = Array.from({ length: 260 }, (_, index) => ({
+      name: `Test recipient ${index + 1}`, phone: '1202555' + String(index).padStart(4, '0'), optedIn: index < 250, tags: ['Volume'],
+    }));
+    assert.deepEqual(await request(root + '/contacts/import', 'POST', audience), { created: 260, skipped: 0 });
+    assert.deepEqual(await request(root + '/contacts/import', 'POST', audience), { created: 0, skipped: 260 });
+    const { id: templateId } = await request<Template>(root + '/templates', 'POST', {
+      name: 'bulk_offer', category: 'MARKETING', language: 'en', body: 'Hello {{1}}',
+    });
+    const campaign = await request<{ id: string; total: number }>(root + '/campaigns', 'POST', {
+      name: 'Batch delivery', templateId, tag: 'Volume', params: ['{{name}}'],
+    });
+    assert.equal(campaign.total, 250);
+    const delivered = await poll(() => request<Message[]>(root + '/campaigns/' + campaign.id + '/messages'),
+      messages => messages.filter(message => message.status === 'delivered').length === 250);
+    assert.equal(delivered.length, 250);
+    assert.equal(new Set(delivered.map(message => message.contactId)).size, 250);
+    assert.equal(new Set(delivered.map(message => message.providerId)).size, 250);
+    assert.ok(delivered.some(message => message.text === 'Hello Test recipient 250'));
+  } finally { await env.close(); }
+});
+
+test('shared hosting sends OTP and inbox replies immediately and drains broadcasts via cron', async () => {
+  const env = await fixture('demo', undefined, 'cron');
+  try {
+    const { request } = env;
+    const project = await request<Project>('/projects', 'POST', { name: 'Shared hosting test' });
+    const root = '/projects/' + project.id;
+    const contact = await request<Contact>(root + '/contacts', 'POST', { name: 'Test recipient', phone: '+1 202 555 0118', optedIn: true });
+    const authentication = await request<Template>(root + '/templates', 'POST', {
+      name: 'login_code', category: 'AUTHENTICATION', language: 'en', body: '{{1}} is your code.',
+    });
+    const marketing = await request<Template>(root + '/templates', 'POST', {
+      name: 'offer', category: 'MARKETING', language: 'en', body: 'An offer for {{1}}.',
+    });
+    const reply = await request<Message>(root + '/contacts/' + contact.id + '/messages', 'POST', { text: 'Hello' });
+    assert.equal(reply.status, 'delivered');
+    const otp = await request<{messageId: string}>(root + '/otp', 'POST', { phone: contact.phone, templateId: authentication.id });
+    assert.equal((await request<Message>(root + '/messages/' + otp.messageId)).status, 'delivered');
+    const campaign = await request<{id: string}>(root + '/campaigns', 'POST', { name: 'Scheduled queue', templateId: marketing.id, params: ['{{name}}'] });
+    const campaignPath = root + '/campaigns/' + campaign.id + '/messages';
+    assert.equal((await request<Message[]>(campaignPath))[0].status, 'queued');
+    const runs = await Promise.all([env.runQueueOnce(), env.runQueueOnce()]);
+    assert.deepEqual(runs.map(run => run.stdout.trim()).sort(), ['RelayDesk queue processed 0 jobs.', 'RelayDesk queue processed 1 jobs.']);
+    assert.deepEqual((await request<Message[]>(campaignPath)).map(message => message.status), ['delivered']);
+  } finally { await env.close(); }
+});
+
+test('server-to-server OTP enforces project keys, wrong-code limits and single use', async () => {
+  const env = await fixture('demo');
+  try {
+    const { raw, request } = env;
+    const project = await request<Project>('/projects', 'POST', { name: 'OTP integration' });
+    const projectPath = '/projects/' + project.id;
+    const integrationPath = '/integrations/' + project.id;
+    const template = await request<Template>(projectPath + '/templates', 'POST', {
+      name: 'login_code', category: 'AUTHENTICATION', body: '{{1}} is your verification code.', language: 'en',
+    });
+
+    const rotate = () => request<{ key: string }>(projectPath + '/settings/api-key', 'POST');
+    const oldKey = await rotate();
+    const currentKey = await rotate();
+    const headers = { Authorization: 'Bearer ' + currentKey.key };
+    const payload = { phone: '+1 202 555 0110', templateId: template.id };
+    const issue = () => request<{ requestId: string; messageId: string; demoCode: string }>(integrationPath + '/otp', 'POST', payload, headers);
+    assert.equal((await raw(integrationPath + '/otp', 'POST', payload)).status, 401);
+    assert.equal((await raw(integrationPath + '/otp', 'POST', payload, { Authorization: 'Bearer ' + oldKey.key })).status, 401);
+    const otp = await issue();
+    assert.equal((await raw(integrationPath + '/otp', 'POST', payload, headers)).status, 429);
+    const readOtp = () => request<{ status: string }>(integrationPath + '/messages/' + otp.messageId, 'GET', undefined, headers);
+    await poll(readOtp, result => result.status === 'delivered');
+
+    const verify = (requestId: string, code: string) => raw(integrationPath + '/otp/verify', 'POST', { requestId, code }, headers);
+    const wrongCode = otp.demoCode === '000000' ? '000001' : '000000';
+    for (let attempt = 0; attempt < 5; attempt++) assert.equal((await verify(otp.requestId, wrongCode)).status, 400);
+    assert.equal((await verify(otp.requestId, otp.demoCode)).status, 400);
+
+    const another = await request<{ requestId: string; demoCode: string }>(integrationPath + '/otp', 'POST', {
+      ...payload, phone: '+1 202 555 0111',
+    }, headers);
+    const verifications = await Promise.all([
+      verify(another.requestId, another.demoCode), verify(another.requestId, another.demoCode),
+    ]);
+    assert.deepEqual(verifications.map(response => response.status).sort(), [200, 400]);
+
+    const expiring = await request<{ requestId: string; demoCode: string; messageId: string }>(integrationPath + '/otp', 'POST', {
+      ...payload, phone: '+1 202 555 0113',
+    }, headers);
+    await poll(() => request<{ status: string }>(integrationPath + '/messages/' + expiring.messageId, 'GET', undefined, headers),
+      state => state.status === 'delivered');
+    env.expireOtp(expiring.requestId);
+    assert.equal((await verify(expiring.requestId, expiring.demoCode)).status, 400);
   } finally { await env.close(); }
 });
 
@@ -195,25 +401,111 @@ test('private mode gates access and verifies signed webhook routing and the Clou
     assert.equal(templates.find(template => template.id === '555003')?.status, 'APPROVED');
     assert.equal((await raw(syncPath, 'POST')).status, 502);
     assert.deepEqual((await request<ProjectData>(secondPath)).templates, templates);
+    const outsideWindow = await request<Contact>(secondPath + '/contacts', 'POST', {
+      name: 'No inbound chat', phone: '+1 202 555 0112',
+    });
+    const closedWindow = await raw(secondPath + '/contacts/' + outsideWindow.id + '/messages', 'POST', { text: 'Reply' });
+    assert.equal(closedWindow.status, 409);
+    assert.match((await closedWindow.json() as { error: string }).error, /24-hour customer service window/);
+    const campaignPath = secondPath + '/campaigns';
+    const broadcast = { name: 'Test offer', templateId: '555003' };
+    assert.equal((await raw(campaignPath, 'POST', broadcast)).status, 400);
+    await request(secondPath + '/contacts/' + two.contacts[0].id, 'PATCH', { optedIn: true });
+    const campaign = await request<{ id: string; total: number }>(campaignPath, 'POST', broadcast);
+    assert.equal(campaign.total, 1);
     const plain = await request<Message>(thread, 'POST', { text: 'Reply' });
     const utility = await request<Message>(thread, 'POST', { templateId: '555001', params: ['R-47'] });
+    const otpInput = { phone: '919000012345', templateId: '555002' };
+    assert.equal((await raw(secondPath + '/otp', 'POST', otpInput)).status, 400);
     const otp = await request<{ requestId: string; messageId: string; demoCode?: string }>(secondPath + '/otp', 'POST',
-      { phone: '919000012345', templateId: '555002' });
+      { ...otpInput, params: ['support@example.com'] });
     assert.equal(otp.demoCode, undefined);
     const read = () => request<{ messages: Message[] }>(thread);
     const expected = [plain.id, utility.id, otp.messageId];
     await poll(read, data => expected.every(id => data.messages.some(message => message.id === id && message.status === 'accepted')));
+    const campaignMessages = () => request<Message[]>(campaignPath + '/' + campaign.id + '/messages');
+    const [campaignMessage] = await poll(campaignMessages, items => items[0]?.status === 'accepted');
+    const callback = (id: string, status: string) => ({
+      id: 'wamid.mock.' + id, status, biz_opaque_callback_data: id, timestamp: String(Math.floor(Date.now() / 1000)),
+    });
     const event = { entry: [{ changes: [{ field: 'messages', value: {
-      metadata: { phone_number_id: '123451234512' }, statuses: ['read', 'sent', 'delivered'].map(status => ({
-        id: 'wamid.mock.' + plain.id, status, biz_opaque_callback_data: plain.id, timestamp: String(Date.now()),
-      })),
+      metadata: { phone_number_id: '123451234512' }, statuses: [
+        ...['read', 'sent', 'delivered'].map(status => callback(plain.id, status)),
+        callback(campaignMessage.id, 'delivered'),
+      ],
     } }] }] };
     const statusSignature = 'sha256=' + createHmac('sha256', appSecret).update(JSON.stringify(event)).digest('hex');
     assert.equal((await raw(hook, 'POST', event, { 'X-Hub-Signature-256': statusSignature })).status, 200);
     assert.equal((await read()).messages.find(message => message.id === plain.id)?.status, 'read');
+    assert.equal((await campaignMessages())[0].status, 'delivered');
+
+    const projectKey = await request<{ key: string }>(secondPath + '/settings/api-key', 'POST');
+    const integrationHeaders = { Authorization: 'Bearer ' + projectKey.key };
+    const messagesPath = '/integrations/' + second.id + '/messages';
+    const notify = (order: string) => request<{ id: string }>(messagesPath, 'POST', {
+      phone: '919000012345', templateId: '555001', params: [order], eventId: order,
+    }, integrationHeaders);
+    const statusOf = (id: string) => request<{ status: string; error: string }>(messagesPath + '/' + id, 'GET', undefined, integrationHeaders);
+    const rejected = await notify('R-REJECTED');
+    const interrupted = await notify('R-INTERRUPTED');
+    assert.match((await poll(() => statusOf(rejected.id), state => state.status === 'failed')).error, /invalid template parameter/i);
+    assert.match((await poll(() => statusOf(interrupted.id), state => state.status === 'uncertain')).error, /temporarily unavailable/i);
+    const throttled = await notify('R-THROTTLED');
+    const retryLog = () => request<{ logs: { detail: string }[] }>(secondPath + '/logs?query=Send+rate+limited');
+    await poll(retryLog, result => result.logs.some(entry => entry.detail === throttled.id));
+    assert.equal((await statusOf(throttled.id)).status, 'queued');
+    env.makeRetryDue(throttled.id);
+    await poll(() => statusOf(throttled.id), state => state.status === 'accepted');
+    assert.equal((await retryLog()).logs.filter(entry => entry.detail === throttled.id).length, 1);
+
+    const whatsappUserId = 'US.12345678901234567';
+    async function inbound(messageId: string, text: string, phone?: string) {
+      const payload = { object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'messages', value: {
+        metadata: { phone_number_id: '123451234512' },
+        contacts: [{ user_id: whatsappUserId, wa_id: phone, profile: { name: 'Test Customer', username: 'fixture_customer' } }],
+        messages: [{ id: messageId, from: phone, from_user_id: whatsappUserId, type: 'text', text: { body: text },
+          timestamp: String(Math.floor(Date.now() / 1000)) }],
+      } }] }] };
+      const digest = createHmac('sha256', appSecret).update(JSON.stringify(payload)).digest('hex');
+      assert.equal((await raw(hook, 'POST', payload, { 'X-Hub-Signature-256': 'sha256=' + digest })).status, 200);
+    }
+    await inbound('wamid.user-id-only', 'Hello from a username');
+    const byUser = (await request<ProjectData>(secondPath)).contacts.find(contact => contact.whatsappUserId === whatsappUserId);
+    assert.ok(byUser);
+    assert.equal(byUser.phone, undefined);
+    assert.equal(byUser.whatsappUsername, 'fixture_customer');
+    const usernameThread = secondPath + '/contacts/' + byUser.id + '/messages';
+    const usernameReply = await request<Message>(usernameThread, 'POST', { text: 'Reply to username' });
+    await poll(() => request<{ messages: Message[] }>(usernameThread), result =>
+      result.messages.some(message => message.id === usernameReply.id && message.status === 'accepted'));
+    await inbound('wamid.user-id-and-phone', 'Linked to saved number', '12025550112');
+    const linked = (await request<ProjectData>(secondPath)).contacts.filter(contact => contact.whatsappUserId === whatsappUserId);
+    assert.deepEqual(linked.map(contact => [contact.id, contact.phone]), [[outsideWindow.id, '12025550112']]);
+    const linkedPath = secondPath + '/contacts/' + outsideWindow.id + '/messages';
+    const linkedThread = await request<{ messages: Message[] }>(linkedPath);
+    assert.deepEqual(linkedThread.messages.map(message => message.text).sort(), ['Hello from a username', 'Linked to saved number', 'Reply to username']);
+    const phoneReply = await request<Message>(linkedPath, 'POST', { text: 'Reply using saved number' });
+    const verifiedThread = await poll(() => request<{ messages: Message[] }>(linkedPath), result =>
+      result.messages.some(message => message.id === phoneReply.id && message.status === 'accepted'));
+
     await request('/logout', 'POST');
     assert.equal((await raw(firstPath)).status, 401);
     await request('/login', 'POST', { password: 'a-long-owner-password' });
     assert.equal((await raw(firstPath)).status, 200);
+
+    const restored = await fixture('live', await env.snapshot());
+    try {
+      assert.equal((await restored.raw(secondPath)).status, 401);
+      await restored.request('/login', 'POST', { password: 'a-long-owner-password' });
+      const restoredSettings = await restored.request<Settings>(secondPath + '/settings');
+      assert.equal(restoredSettings.verifyToken, settings.verifyToken);
+      assert.equal(restoredSettings.hasSecret, true);
+      assert.equal(restoredSettings.hasToken, true);
+      assert.equal(restoredSettings.hasApiKey, true);
+      const restoredStatus = await restored.request<{ status: string }>(messagesPath + '/' + rejected.id, 'GET', undefined, integrationHeaders);
+      assert.equal(restoredStatus.status, 'failed');
+      const restoredThread = await restored.request<{ messages: Message[] }>(linkedPath);
+      assert.deepEqual(restoredThread.messages.map(message => message.id), verifiedThread.messages.map(message => message.id));
+    } finally { await restored.close(); }
   } finally { await env.close(); }
 });

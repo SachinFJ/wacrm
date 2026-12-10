@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 
 const originalFetch = globalThis.fetch;
 let templateSyncs = 0;
+const throttled = new Set();
 globalThis.fetch = async (input, init) => {
   const address = new URL(input instanceof Request ? input.url : input);
   if (address.hostname !== 'graph.facebook.com') return originalFetch(input, init);
@@ -29,7 +30,8 @@ globalThis.fetch = async (input, init) => {
       },
       {
         id: '555002', name: 'login_code', status: 'APPROVED', category: 'AUTHENTICATION', language: 'en',
-        components: [{ type: 'BODY', text: '{{1}} is your verification code.' }, { type: 'BUTTONS', buttons: [{ type: 'OTP' }] }],
+        parameter_format: 'POSITIONAL', components: [{ type: 'BODY', text: '{{1}} is your verification code. Support: {{2}}.' },
+          { type: 'BUTTONS', buttons: [{ type: 'URL', url: 'https://www.whatsapp.com/otp/code/?otp_type=COPY_CODE&code=otp{{1}}' }] }],
       },
     ];
     const paging = templateSyncs === 3 ? { next } : { next, cursors: { after: 'next-template-page' } };
@@ -40,18 +42,48 @@ globalThis.fetch = async (input, init) => {
     assert.equal(id, '123451234512');
     const message = JSON.parse(init.body);
     assert.equal(message.messaging_product, 'whatsapp');
-    assert.equal(message.to, '919000012345');
     assert.match(message.biz_opaque_callback_data, /^[0-9a-f-]{36}$/);
+    if (message.recipient) {
+      assert.equal(message.recipient, 'US.12345678901234567');
+      assert.equal(message.to, undefined);
+      assert.equal(message.type, 'text');
+      assert.equal(message.text.body, 'Reply to username');
+      return Response.json({ messages: [{ id: 'wamid.mock.' + message.biz_opaque_callback_data }] });
+    }
+    if (message.type === 'text' && message.text.body === 'Reply using saved number') {
+      assert.equal(message.to, '12025550112');
+      return Response.json({ messages: [{ id: 'wamid.mock.' + message.biz_opaque_callback_data }] });
+    }
+    assert.equal(message.to, '919000012345');
     if (message.type === 'text') {
       assert.equal(message.text.body, 'Reply');
     } else if (message.template.name === 'login_code') {
       assert.equal(message.template.components[0].type, 'body');
       const code = message.template.components[0].parameters[0].text;
       assert.match(code, /^\d{6}$/);
+      assert.deepEqual(message.template.components[0].parameters, [{ type: 'text', text: code }, { type: 'text', text: 'support@example.com' }]);
       assert.deepEqual(message.template.components[1], { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: code }] });
+    } else if (message.template.name === 'welcome_offer') {
+      assert.equal(message.type, 'template');
+      assert.deepEqual(message.template.language, { code: 'en_US' });
+      assert.deepEqual(message.template.components, []);
     } else {
       assert.equal(message.template.name, 'order_ready');
-      assert.deepEqual(message.template.components[0].parameters, [{ parameter_name: 'order_id', type: 'text', text: 'R-47' }]);
+      const parameters = message.template.components[0].parameters;
+      const order = parameters[0].text;
+      assert.deepEqual(parameters, [{ parameter_name: 'order_id', type: 'text', text: order }]);
+      if (order === 'R-REJECTED') {
+        return Response.json({ error: { code: 132012, message: 'Invalid template parameter' } }, { status: 400 });
+      }
+      if (order === 'R-INTERRUPTED') {
+        return Response.json({ error: { message: 'Temporarily unavailable' } }, { status: 503 });
+      }
+      if (order === 'R-THROTTLED') {
+        if (!throttled.has(message.biz_opaque_callback_data)) {
+          throttled.add(message.biz_opaque_callback_data);
+          return Response.json({ error: { code: 130429, message: 'Rate limit hit' } }, { status: 429 });
+        }
+      } else assert.equal(order, 'R-47');
     }
     return Response.json({ messages: [{ id: 'wamid.mock.' + message.biz_opaque_callback_data }] });
   }
