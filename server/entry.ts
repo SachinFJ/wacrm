@@ -1,8 +1,4 @@
-export {};
-
-const queueOrigin = process.env.CRM_QUEUE_ORIGIN;
-
-if (process.argv.includes('--queue-once') && queueOrigin) {
+async function runManagedQueue(queueOrigin: string) {
   try {
     const origin = new URL(queueOrigin);
     const queueToken = process.env.CRM_QUEUE_TOKEN;
@@ -25,6 +21,14 @@ if (process.argv.includes('--queue-once') && queueOrigin) {
     console.error('RelayDesk queue failed:', error instanceof Error ? error.message : error);
     process.exitCode = 1;
   }
+}
+
+const queueOrigin = process.env.CRM_QUEUE_ORIGIN;
+if (process.argv.includes('--queue-once') && queueOrigin) {
+  void runManagedQueue(queueOrigin);
 } else {
-  await import('./index');
+  void import('./index').catch(error => {
+    console.error('RelayDesk failed to start:', error);
+    process.exitCode = 1;
+  });
 }

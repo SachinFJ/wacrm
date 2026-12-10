@@ -20,7 +20,7 @@ await new Promise(resolve => socket.listen(0, '127.0.0.1', resolve));
 const { port } = socket.address();
 await new Promise(resolve => socket.close(resolve));
 const processEnv = { ...process.env, PORT: String(port), CRM_HOST: '127.0.0.1', CRM_DEMO: '1', CRM_DATA_DIR: directory };
-const server = spawn(process.execPath, ['dist/server.mjs'], { env: processEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+const server = spawn(process.execPath, ['-e', "require('./server.js')"], { env: processEnv, stdio: ['ignore', 'pipe', 'pipe'] });
 let browser;
 try {
   await new Promise((resolve, reject) => {
