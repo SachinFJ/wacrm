@@ -34,12 +34,49 @@ syncBuiltinESMExports();
 const originalFetch = globalThis.fetch;
 let templateSyncs = 0;
 const throttled = new Set();
+const profilePhoneId = '123456789012345';
+const businessProfile = { description: 'Original shop description', websites: ['https://shop.example'] };
+let requestedName;
 globalThis.fetch = async (input, init) => {
   const address = new URL(input instanceof Request ? input.url : input);
   if (address.hostname !== 'graph.facebook.com') return originalFetch(input, init);
-  assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer test-token');
   const [, version, id, action] = address.pathname.split('/');
+  const headers = new Headers(init?.headers);
+  assert.equal(headers.get('authorization'), id === 'upload:profile-photo' ? 'OAuth test-token' : 'Bearer test-token');
   assert.equal(version, 'v24.0');
+  if (id === 'app') return Response.json({ id: '111222333444' });
+  if (id === '111222333444' && action === 'uploads') {
+    assert.equal(init.method, 'POST');
+    assert.equal(address.searchParams.get('file_type'), 'image/png');
+    assert.equal(address.searchParams.get('file_name'), 'profile.png');
+    return Response.json({ id: 'upload:profile-photo?sig=mock' });
+  }
+  if (id === 'upload:profile-photo') {
+    assert.equal(init.method, 'POST');
+    assert.equal(headers.get('file_offset'), '0');
+    assert.equal(address.searchParams.get('sig'), 'mock');
+    assert.equal(Buffer.from(init.body).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+    return Response.json({ h: '4::profile-photo-handle' });
+  }
+  if (id === profilePhoneId && action === 'whatsapp_business_profile') {
+    if (init.method === 'GET') return Response.json({ data: [businessProfile] });
+    const { messaging_product, profile_picture_handle, ...updates } = JSON.parse(init.body);
+    assert.equal(messaging_product, 'whatsapp');
+    assert.equal(profile_picture_handle, '4::profile-photo-handle');
+    assert.deepEqual(updates, { description: 'Customer support', websites: ['https://shop.example', 'https://help.example'] });
+    Object.assign(businessProfile, updates, { profile_picture_url: 'https://pps.whatsapp.net/profile.jpg' });
+    return Response.json({ success: true });
+  }
+  if (id === profilePhoneId && !action) {
+    if (init.method === 'POST') {
+      assert.equal(init.body, undefined);
+      requestedName = address.searchParams.get('new_display_name');
+      assert.equal(requestedName, 'Field Service & Support');
+      return Response.json({ success: true });
+    }
+    return Response.json({ id, display_phone_number: '+91 90000 00010', verified_name: 'Field Service',
+      name_status: 'APPROVED', new_display_name: requestedName, new_name_status: requestedName && 'PENDING_REVIEW' });
+  }
   if (!action) return Response.json({ id, display_phone_number: '+91 90000 00010' });
   if (action === 'subscribed_apps') {
     assert.equal(init.method, 'POST');

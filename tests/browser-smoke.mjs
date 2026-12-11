@@ -179,6 +179,24 @@ try {
   await page.getByText('Consent keywords saved.', { exact: true }).waitFor();
   await page.getByRole('row', { name: /Ayesha Rao.*Opted in.*Owner/i }).waitFor();
 
+  await go('WhatsApp profile');
+  await page.getByLabel('Business description').fill('Support for Field Service customers.');
+  await page.getByLabel('Profile photo').setInputFiles({
+    name: 'profile.png', mimeType: 'image/png',
+    buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'),
+  });
+  await page.getByRole('img', { name: 'WhatsApp business profile' }).waitFor();
+  await page.getByRole('button', { name: 'Save WhatsApp profile' }).click();
+  await page.getByText('WhatsApp profile saved.', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Change display name' }).click();
+  await page.getByRole('dialog').getByLabel('New display name').fill('Field Service Support');
+  await page.getByRole('button', { name: 'Save demo name' }).click();
+  await page.getByRole('heading', { name: 'Field Service Support', exact: true }).waitFor();
+  await page.reload();
+  await page.getByRole('heading', { name: 'Field Service Support', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('Business description').inputValue(), 'Support for Field Service customers.');
+  assert.ok(await page.getByRole('img', { name: 'WhatsApp business profile' }).evaluate(image => image.complete && image.naturalWidth > 0));
+
   await go('Activity log');
   await page.getByText('OTP verified', { exact: true }).waitFor();
   await page.getByRole('textbox', { name: 'Search activity' }).fill('OTP verified');
@@ -253,6 +271,11 @@ try {
   await page.getByRole('button', { name: 'Check delivery', exact: true }).click();
   await page.getByRole('heading', { name: 'Check delivery' }).waitFor();
   assert.equal(await page.evaluate(() => document.activeElement?.id), 'docs-delivery');
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+  await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+  await go('WhatsApp profile');
+  await page.getByRole('heading', { name: 'Returns', exact: true }).waitFor();
+  assert.equal(await page.getByLabel('Business description').inputValue(), '');
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
 
   assert.deepEqual(failures, []);

@@ -184,7 +184,7 @@ export function Dashboard({ data, navigate, days, setDays }: { data: ProjectData
         <header className="card-head"><div><h3>WhatsApp connection</h3><p>Messaging status for this project</p></div><Cable size={19} /></header>
         <div className="connection-status"><span className="quick-icon tile-green"><MessageCircle size={19} /></span><div><strong>WhatsApp Cloud API</strong>
           <small>{isDemo ? 'Preview messages are simulated' : project.connected ? 'Connected to your project' : 'Connect your business number'}</small></div>
-          <Pill text={isDemo ? 'Demo' : project.connected ? 'Connected' : 'Offline'} tone={project.connected || isDemo ? 'green' : 'gray'} dot /></div>
+          <Pill text={isDemo ? 'Demo' : project.connected ? 'Connected' : 'Not verified'} tone={project.connected || isDemo ? 'green' : 'gray'} dot /></div>
         <dl className="queue-health">
           <div><dt>Queue</dt><dd>{queue.pending} pending · {queue.due} due</dd></div>
           {queue.mode === 'cron' && <div><dt>Last scheduler run</dt><dd>

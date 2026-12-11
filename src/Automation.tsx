@@ -242,10 +242,13 @@ export function Otp({ data, refresh, notify }: PageProps) {
     } catch (issue) { setError((issue as Error).message); } finally { setBusy(false); }
   }
   return <>
-    <PageTitle title="OTP & verification" description="Send and verify a one-time code with a WhatsApp authentication template." />
+    <PageTitle title="OTP & verification" description="Test WhatsApp login codes for the selected project." />
+    <p className="feedback section-help">RelayDesk sends these codes from this project’s WhatsApp number. To use them for customer sign-in, connect your website or app using <a href="#developer-docs">Developer docs</a>.</p>
     <div className="settings-grid">
       <section className="card settings-card">
-        <div className="settings-heading"><span className="metric-icon tile-violet"><KeyRound size={20} /></span><div><h3>Send a verification code</h3><p>The code expires after 5 minutes.</p></div></div>
+        <div className="settings-heading"><span className="metric-icon tile-violet"><KeyRound size={20} /></span><div><h3>Send a verification code</h3><p>Use a number you control. The code expires after 5 minutes.</p></div></div>
+        {!templates.length && <p className="form-hint" role="status">Create an Authentication template with a Copy Code button in WhatsApp Manager, then <a href="#templates">sync approved templates</a> into this project.</p>}
+        {!data.project.connected && data.project.mode === 'live' && <p className="form-hint"><a href="#settings">Verify the WhatsApp connection</a> to send a test code.</p>}
         <form className="settings-form" onSubmit={send}>
           <Field label="WhatsApp number"><input required type="tel" value={phone} onChange={event => setPhone(event.target.value)} placeholder="+91 98765 43210" /></Field>
           <Field label="Authentication template"><Select required value={template} onChange={event => { setTemplate(event.target.value); setParams([]); }}><option value="">Choose a template</option>
@@ -254,7 +257,8 @@ export function Otp({ data, refresh, notify }: PageProps) {
             <p className="form-hint">RelayDesk generates the first parameter as the verification code. Fill in the remaining template parameters.</p>
             <ParameterFields template={selectedTemplate} values={params} setValues={setParams} startAt={1} />
           </>}
-          {action === 'send' && <ErrorText error={error} />}<FormActions label="Send OTP" loading={busy} />
+          {action === 'send' && <ErrorText error={error} />}
+          <div className="form-actions"><Button type="submit" tone="primary" disabled={busy || !selectedTemplate || (data.project.mode === 'live' && !data.project.connected)}>Send OTP</Button></div>
         </form>
         <div className="profile-controls">
           <div className="form-actions">
@@ -266,7 +270,7 @@ export function Otp({ data, refresh, notify }: PageProps) {
         </div>
       </section>
       <section className="card settings-card">
-        <div className="settings-heading"><span className="metric-icon tile-green"><ShieldCheck size={20} /></span><div><h3>Verify a code</h3><p>Confirm the recipient received their code.</p></div></div>
+        <div className="settings-heading"><span className="metric-icon tile-green"><ShieldCheck size={20} /></span><div><h3>Verify a code</h3><p>Enter the six digits from the test phone to check that the code works.</p></div></div>
         {!request ? <Empty icon={<Fingerprint size={23} />} title="No code requested" text="Send an OTP to start a verification." /> :
           <form className="settings-form" onSubmit={verify}>
             <div className="code-meta"><small>Request ID</small><code>{request.requestId}</code><small>Expires {fullTime(request.expiresAt)}</small></div>
@@ -347,7 +351,7 @@ export function Settings({ data, refresh, notify, openDeveloperDocs }: PageProps
       </section>
       <section className="card settings-card">
         <div className="settings-heading"><span className="metric-icon tile-green"><Link size={20} /></span><div><h3>WhatsApp Cloud API</h3><p>Connect one business number to this project.</p></div>
-          <Pill text={demo ? 'Demo' : data.project.connected ? 'Connected' : 'Offline'} tone={demo || data.project.connected ? 'green' : 'gray'} dot /></div>
+          <Pill text={demo ? 'Demo' : data.project.connected ? 'Connected' : 'Not verified'} tone={demo || data.project.connected ? 'green' : 'gray'} dot /></div>
         {demo && <div className="feedback">This preview simulates sending and receiving. Live credentials can be saved in the private installation.</div>}
         <form className="settings-form" onSubmit={event => { event.preventDefault(); void work('connection', async () => {
           await api(root + '/settings', 'PUT', { phoneNumberId, wabaId, graphVersion: version, ...(accessToken ? { accessToken } : {}), ...(appSecret ? { appSecret } : {}) });

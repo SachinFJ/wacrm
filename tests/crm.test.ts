@@ -12,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import type { CampaignAudience, ConsentEvent, Contact, Message, OtpHistory, Project, ProjectData, Settings, Template } from '../src/model';
+import type { BusinessProfile } from '../src/profile-model';
 
 const ownerCredentials = { email: 'owner@example.test', password: 'a-long-owner-password' };
 const mailEnvironment = {
@@ -651,6 +652,39 @@ test('Meta template submission and rich utility delivery preserve button indexes
     assert.equal(JSON.parse(events.at(-1)!.body).data.status, 'read');
     assert.ok((await request<ProjectData>(root)).queue.lastWebhookAt);
   } finally { await env.close(); }
+});
+
+test('the owner can read and update the configured WhatsApp profile and submit a separate name review', async () => {
+  const { close, raw, request } = await fixture('live');
+  try {
+    assert.equal((await raw('/projects/' + randomUUID() + '/business-profile')).status, 401);
+    await request('/login', 'POST', ownerCredentials);
+    const project = await request<Project>('/projects', 'POST', { name: 'Profile project' });
+    const root = '/projects/' + project.id;
+    const path = root + '/business-profile';
+    assert.equal((await raw(path)).status, 409);
+    const phoneId = '123456789012345';
+    await request(root + '/settings', 'PUT', { phoneNumberId: phoneId, wabaId: '1234212342', graphVersion: 'v24.0',
+      accessToken: 'test-token', appSecret: 'test-app-secret' });
+    const before = await request<BusinessProfile>(path);
+    assert.equal(before.name, 'Field Service');
+    assert.equal(before.description, 'Original shop description');
+    assert.equal((await raw(path, 'PATCH', { phoneId: '123451234512', about: 'Wrong sender' })).status, 409);
+    assert.equal((await raw(path, 'PATCH', { phoneId, websites: ['javascript:alert(1)'] })).status, 400);
+    assert.equal((await raw(path, 'PATCH', { phoneId, photo: { name: 'example.png', mime: 'image/png', contents: 'YQ==' } })).status, 400);
+    await request(path, 'PATCH', { phoneId, description: 'Customer support', websites: ['https://shop.example', 'https://help.example'],
+      photo: { name: 'example.png', mime: 'image/png', contents: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=' } });
+    const updated = await request<BusinessProfile>(path);
+    assert.equal(updated.description, 'Customer support');
+    assert.equal(updated.photoUrl, 'https://pps.whatsapp.net/profile.jpg');
+    assert.deepEqual(updated.websites, ['https://shop.example', 'https://help.example']);
+    assert.equal(updated.name, before.name);
+    await request(path + '/display-name', 'POST', { phoneId, name: 'Field Service & Support' });
+    const review = await request<BusinessProfile>(path);
+    assert.equal(review.name, before.name);
+    assert.equal(review.requestedName, 'Field Service & Support');
+    assert.equal(review.requestedNameStatus, 'PENDING_REVIEW');
+  } finally { await close(); }
 });
 
 test('private mode gates access and verifies signed webhook routing and the Cloud API contract', async () => {

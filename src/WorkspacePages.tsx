@@ -447,12 +447,13 @@ export function Consent({ data, notify }: PageProps) {
   const [optOut, setOptOut] = useState('');
   const [query, setQuery] = useState('');
   const [busy, setBusy] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState('');
   const apply = (keywords: ConsentKeywords) => { setOptIn(keywords.optIn.join(', ')); setOptOut(keywords.optOut.join(', ')); };
   useEffect(() => {
     let current = true;
     void api<{ keywords: ConsentKeywords; events: ConsentEvent[] }>(root + '/consent').then(result => {
-      if (current) { apply(result.keywords); setRecords(result.events); }
+      if (current) { apply(result.keywords); setRecords(result.events); setLoaded(true); }
     }).catch(issue => { if (current) setError(issue.message); });
     return () => { current = false; };
   }, [root]);
@@ -466,17 +467,19 @@ export function Consent({ data, notify }: PageProps) {
   }
   const results = records.filter(item => [item.name, item.source].some(value => value.toLowerCase().includes(query.toLowerCase())));
   return <>
-    <PageTitle title="Consent" description="Manage opt-in keywords and review recent consent changes." />
+    <PageTitle title="Consent" description="Manage permission to send campaigns on WhatsApp." />
+    <p className="feedback section-help">An opt-in lets a contact receive campaigns from this project. Ordinary customer messages can still appear in Inbox. A configured opt-out message such as STOP removes that contact from campaign audiences.</p>
     <div className="settings-grid">
       <section className="card settings-card">
-        <h3>WhatsApp keywords</h3>
+        <h3>Opt-in and opt-out keywords</h3>
         <form className="settings-form" onSubmit={save}>
-          <Field label="Opt-in keywords" hint="Separate keywords with commas."><input value={optIn} onChange={event => setOptIn(event.target.value)} /></Field>
-          <Field label="Opt-out keywords" hint="STOP is always accepted."><input value={optOut} onChange={event => setOptOut(event.target.value)} required /></Field>
-          <ErrorText error={error} /><FormActions label="Save keywords" loading={busy} />
+          <Field label="Opt-in keywords" hint="Optional. Use a word like START when you tell customers it subscribes them to campaigns. Separate words with commas."><input disabled={!loaded || busy} value={optIn} onChange={event => setOptIn(event.target.value)} /></Field>
+          <Field label="Opt-out keywords" hint="STOP always works. Separate additional words or phrases with commas."><input disabled={!loaded || busy} value={optOut} onChange={event => setOptOut(event.target.value)} required /></Field>
+          <ErrorText error={error} /><FormActions label="Save keywords" loading={!loaded || busy} />
         </form>
       </section>
       <section className="card list-card">
+        <div className="card-head"><div><h3>Consent history</h3><p>See when contacts subscribed or opted out.</p></div></div>
         <div className="list-toolbar"><SearchBox value={query} onChange={setQuery} placeholder="Search consent history" /></div>
         {results.length ? <div className="table-wrap"><table><thead><tr><th>Contact</th><th>Consent</th><th>Source</th><th>Time</th></tr></thead>
           <tbody>{results.map(item => <tr key={item.id}><td>{item.name}</td>

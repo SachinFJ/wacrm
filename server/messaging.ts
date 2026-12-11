@@ -18,6 +18,10 @@ export async function graph<T>(config: Credentials, endpoint: string | URL, meth
     method, headers: { Authorization: `Bearer ${config.accessToken}`, 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(12000),
   });
+  return graphResponse<T>(response);
+}
+
+export async function graphResponse<T>(response: Response) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     const code = Number.isInteger(payload.error?.code) ? Number(payload.error.code) : undefined;

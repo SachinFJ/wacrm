@@ -16,6 +16,7 @@ import { templateParameters } from '../src/model';
 import { callbackAddress, enqueueCallback } from './callbacks';
 import { uploadWhatsAppMedia, validateMedia, type TemplateAsset } from './media';
 import { registerOwnerAuth, secureEqual } from './owner-auth';
+import { profileChanges, profilePhotoBytes, readBusinessProfile, requestDisplayName, writeBusinessProfile } from './business-profile';
 
 class HttpError extends Error {
   constructor(public status: number, message: string) { super(message); }
@@ -27,7 +28,8 @@ if (process.env.CRM_TRUST_PROXY === '1') app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(helmet({
   crossOriginEmbedderPolicy: false,
-  contentSecurityPolicy: { directives: { 'img-src': ["'self'", 'data:', 'blob:'], 'font-src': ["'self'", 'data:'], 'upgrade-insecure-requests': null } },
+  contentSecurityPolicy: { directives: { 'img-src': ["'self'", 'data:', 'blob:', 'https://*.whatsapp.net', 'https://*.fbcdn.net'],
+    'font-src': ["'self'", 'data:'], 'upgrade-insecure-requests': null } },
 }));
 app.use('/api', (_request, response, next) => { response.set('Cache-Control','no-store'); next(); });
 app.use('/api', express.json({ limit: '10mb', verify: (request, _response, body) => {
@@ -108,6 +110,47 @@ owner.patch('/projects/:projectId', (request, response) => {
     log(project.id, 'Project updated', input.name);
     return saveProject({ ...project, ...input });
   }));
+});
+
+function profileConnection(project: ReturnType<typeof loadProject>, phoneId?: string) {
+  const config = credentials(project.id);
+  if (project.mode === 'live' && (!config.phoneNumberId || !config.accessToken)) {
+    fail(409, 'Save a WhatsApp phone number and access token in Settings to open its profile.');
+  }
+  if (phoneId !== undefined && phoneId !== (project.mode === 'demo' ? project.id : config.phoneNumberId)) {
+    fail(409, 'The project phone number changed. Refresh its profile before saving.');
+  }
+  return config;
+}
+
+owner.get('/projects/:projectId/business-profile', async (request, response) => {
+  const project = loadProject(request);
+  response.json(await readBusinessProfile(project, profileConnection(project)));
+});
+
+owner.patch('/projects/:projectId/business-profile', async (request, response) => {
+  const project = loadProject(request);
+  const input = profileChanges.parse(request.body);
+  const config = profileConnection(project, input.phoneId);
+  let bytes: Buffer | undefined;
+  try { bytes = profilePhotoBytes(input.photo); }
+  catch (error) { return fail(400, (error as Error).message); }
+  await writeBusinessProfile(project, config, input, bytes, () => {
+    const current = profileConnection(project, input.phoneId);
+    if (current.accessToken !== config.accessToken || current.graphVersion !== config.graphVersion) {
+      fail(409, 'The WhatsApp connection changed. Refresh its profile before saving.');
+    }
+  });
+  log(project.id, 'WhatsApp profile updated', 'Business details or profile photo', 'success');
+  response.json({ ok: true });
+});
+
+owner.post('/projects/:projectId/business-profile/display-name', async (request, response) => {
+  const project = loadProject(request);
+  const input = z.strictObject({ phoneId: z.string(), name: required(128) }).parse(request.body);
+  await requestDisplayName(project, profileConnection(project, input.phoneId), input.name);
+  log(project.id, 'WhatsApp display name request', 'Display name submitted', 'success');
+  response.json({ ok: true });
 });
 
 owner.get('/projects/:projectId', (request, response) => {

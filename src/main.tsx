@@ -2,9 +2,10 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client';
 import {
   Activity, ArrowRight, Bot, Boxes, ChevronDown, ChevronRight, CircleHelp, Code2, FileText, FlaskConical,
-  KeyRound, LayoutGrid, LockKeyhole, LogOut, Menu, MessageSquareText, Plus, Send, Settings2, ShieldCheck, UsersRound, X,
+  KeyRound, LayoutGrid, LockKeyhole, LogOut, Menu, MessageSquareText, Plus, Send, Settings2, ShieldCheck, Store, UsersRound, X,
 } from 'lucide-react';
 import { Bots, Otp, Settings } from './Automation';
+import { BusinessProfile } from './BusinessProfile';
 import { Dashboard } from './Dashboard';
 import { DeveloperDocs } from './DeveloperDocs';
 import { Inbox } from './Inbox';
@@ -27,6 +28,7 @@ const nav = [
     { key: 'otp', label: 'OTP & verification', icon: KeyRound },
   ] },
   { label: 'Management', pages: [
+    { key: 'profile', label: 'WhatsApp profile', icon: Store },
     { key: 'consent', label: 'Consent', icon: ShieldCheck },
     { key: 'activity', label: 'Activity log', icon: Activity },
     { key: 'settings', label: 'Settings', icon: Settings2 },
@@ -203,6 +205,7 @@ function Workspace({ session, onSignOut }: { session: OwnerSession; onSignOut: (
             {page === 'templates' && <Templates {...props} openSettings={() => navigate('settings')} />}
             {page === 'bots' && <Bots {...props} startNew={startNew} />}
             {page === 'otp' && <Otp {...props} />}
+            {page === 'profile' && <BusinessProfile {...props} />}
             {page === 'consent' && <Consent {...props} />}
             {page === 'activity' && <ActivityLog {...props} />}
             {page === 'settings' && <Settings {...props} openDeveloperDocs={() => navigate('developer-docs')} />}
